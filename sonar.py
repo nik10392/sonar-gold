@@ -7,7 +7,7 @@ python sonar.py --test        max-priority seven-factor snapshot, even when quie
 python sonar.py --check       read feeds, show coverage, no push or state changes
 python sonar.py --self-test   offline simulated tests
 python sonar.py               max-priority breaking scorecards, checks every 60 seconds
-python sonar.py --once        one weekday scan, notify only on triggers, then exit
+python sonar.py --once        one weekday scan; notify on triggers or due briefings, then exit
 For GitHub Actions set NTFY_TOPIC (and optional NTFY_TOKEN) as secrets.
 Keep sonar-state.json across runs for duplicate suppression and pending retries.
 Never upload local config, state, keys or personal inputs to the repository.
@@ -50,7 +50,10 @@ Quote context up to 36 hours, or 96 hours across a weekend. Older than
 180 s is labelled context, never an independent price trigger. TNX/WTI must
 be within 24 hours of each other for the oil override. An already exceeded threshold
 on startup counts once. Print/news/auction catch-up and retry horizon 15 min.
-Use --check after changing integrations. The script does not send briefings.
+Weekday ntfy briefings are due at 18:00 and 22:45 IST, with a 90-minute
+catch-up window. The last delivered briefing in the persistent state is the
+comparison baseline. Scheduled briefings send even without breaking events.
+Use --check after changing integrations. GitHub scheduling is best effort.
 
 OPTIONAL LOCAL DATA. Only use known, verified values. Replace historical
 examples with the latest observations. WI yields are percentages keyed by CUSIP.
@@ -579,9 +582,9 @@ def readfeeds(state,now,check):
         for r in schedule:
             if isinstance(r,dict): log('FF',r['title'],r['date'],'forecast',r.get('forecast'))
     return data
-def evaluate(state,data,now,check=False,*,snapshot=False):
+def evaluate(state,data,now,check=False,*,snapshot=False,details=None):
     bridge_data=data.get('bridge',{})
-    changes,times={},{}
+    changes,times,prices={},{},{}
     events=[]
     marks=state.setdefault('marks',{})
     seen=state.setdefault('seen',{})
@@ -608,6 +611,8 @@ def evaluate(state,data,now,check=False,*,snapshot=False):
                 continue
             t=stamp(q['at'])
             changes[s],times[s]=p,t
+            prices[s]={'price':str(q['price']),'previous':str(q['previous']),
+                       'day_change':str(p),'at':t}
             recent=fresh(t,now,180)
             if check: log(s,clock(t),f'{p:+.4f}%', 'recent' if recent else 'context only',f'age {max(0,int((now-t)/60))} min')
             if not recent: continue
@@ -696,6 +701,11 @@ def evaluate(state,data,now,check=False,*,snapshot=False):
         if not oil_synced: defaults.append('Oil')
         if not cb_report: defaults.append('CB')
         holdings_date=state['cache']['holdings'][1][0] if factors[5] is not None else None
+        if details is not None:
+            details.update(factors=factors,prices=prices,at=now,
+                           fed_votes=fedvotes,oil_synced=oil_synced,
+                           holdings=state['cache']['holdings'][1][:2] if holdings_date else None,
+                           central_banks=str(tonnes) if cb_report else None)
         return events,scorecard(factors,now,defaults,{s:times[s] for s in older},holdings_date)
     if check:
         log(summary)
@@ -763,17 +773,88 @@ def breaking_card(card,lines,links):
             msg+='\n\n'+link
     return msg+footer
 
+BRIEFING_SLOTS=((18,0,'Pre-NY Session Briefing'),(22,45,'Post-NY Session Wrap'))
+BRIEFING_FACTOR_NAMES=('US 10Y','DXY','Fed/data','VIX','Oil','GLD','Central banks')
+
+def briefing_slot(now):
+    """Weekdays, at or after the requested IST time; retry for 90 minutes."""
+    if not weekday(now): return None
+    dt=DT.fromtimestamp(now,IST)
+    for hour,minute,label in reversed(BRIEFING_SLOTS):
+        due=dt.replace(hour=hour,minute=minute,second=0,microsecond=0)
+        if fresh(due.timestamp(),now,90*60):
+            return due.isoformat(timespec='minutes'),label
+    return None
+
+def briefing_card(card,details,previous,slot_label):
+    """Use the identical seven-factor scorecard, then add compact gold context."""
+    prices=details['prices']
+    f=details['factors']
+    def quote_text(symbol,label):
+        q=prices.get(symbol)
+        if not q: return label+' unavailable'
+        if symbol=='^TNX':
+            bps=(D(q['price'])-D(q['previous']))*100
+            return f'{label} {D(q["price"]):.3f}% ({bps:+.1f} bp)'
+        return f'{label} {D(q["price"]):.2f} ({D(q["day_change"]):+.2f}%)'
+    def effect(v):
+        return {1:'supports gold',-1:'pressures gold',0:'neutral for gold',None:'unscored'}[v]
+    fv=details['fed_votes']
+    fed_text=(f'{len(fv)} scored Fed/data/auction signal(s), {effect(f[2])}' if fv
+              else 'No new scored Fed/data/auction event in 60 min; neutral by rule')
+    oil_text=(('oil/yields override '+effect(f[4])) if details['oil_synced']
+              else 'oil/yields not synchronized; neutral by rule')
+    holdings=details.get('holdings')
+    flow=(f'GLD {D(holdings[1]):+.2f} t ({holdings[0]})' if holdings else 'GLD tonnage unavailable')
+    cb=details.get('central_banks')
+    bank=(f'CB {D(cb):+.2f} t; {effect(f[6])}' if cb is not None else 'CB neutral: no fresh reserve input')
+    explanation=[f'**{slot_label}**','**Gold fundamentals**',
+        f'- {quote_text("^TNX","10Y")} — {effect(f[0])}; {quote_text("DX-Y.NYB","DXY")} — {effect(f[1])}. Yields affect gold\'s opportunity cost; USD moves affect dollar-priced gold.',
+        f'- {fed_text}. Fed repricing can change the direction of yields and USD.',
+        f'- {quote_text("^VIX","VIX")} — {effect(f[3])}; {quote_text("CL=F","WTI")} — {oil_text}. Oil inflation is not automatically bullish for gold.',
+        f'- {flow} — {effect(f[5])}; {bank}. Physical and institutional demand is a slower driver.']
+    explanation.append('**Changes since previous ntfy briefing**')
+    if previous and len(previous.get('factors',[]))==7:
+        arrow={-1:'Bearish',0:'Neutral',1:'Bullish',None:'Missing'}
+        prev_f=previous['factors']
+        shifts=[f'{name}: {arrow[old]} → {arrow[new]}' for name,old,new in zip(BRIEFING_FACTOR_NAMES,prev_f,f) if old!=new]
+        explanation.append(clock(previous['at'])+' — '+('; '.join(shifts) if shifts else 'All seven votes unchanged.'))
+        old_total,new_total=weighted(prev_f)[3],weighted(f)[3]
+        if old_total is not None and new_total is not None:
+            explanation.append(f'Weighted score {float(old_total):+.3f} → {float(new_total):+.3f}; change {float(new_total-old_total):+.3f}.')
+        previous_prices=previous.get('prices',{})
+        moves=[]
+        for symbol,label in [('^TNX','10Y'),('DX-Y.NYB','DXY'),('^VIX','VIX'),('CL=F','WTI')]:
+            a,b=previous_prices.get(symbol),prices.get(symbol)
+            if not a or not b or b['at']<=a['at']: continue
+            prior,latest=D(a['price']),D(b['price'])
+            if prior<=0: continue
+            if symbol=='^TNX': moves.append(f'{label} {(latest-prior)*100:+.1f} bp')
+            else: moves.append(f'{label} {(latest/prior-1)*100:+.2f}%')
+        if moves: explanation.append('Newer quotes vs prior snapshot: '+', '.join(moves)+'.')
+        else: explanation.append('No newer comparable market quotes.')
+    else:
+        explanation.append('No previous ntfy briefing saved; this starts the comparison baseline.')
+    msg=breaking_card(card,explanation,[])
+    # ntfy.sh's payload cap is 4096 bytes. Preserve the seven-factor table/footer.
+    if len(msg.encode('utf8'))>4000:
+        msg=breaking_card(card,explanation[:6]+['Comparison available next briefing; condensed for delivery.'],[])
+    return msg
+
 def test_snapshot():
     # Re-read all feeds. Changes to alert marks and pending messages stay in memory.
     state=json.loads(STATE.read_text(encoding='utf8')) if STATE.exists() else {}
     data=readfeeds(state,time.time(),True)
-    _,message=evaluate(state,data,time.time(),snapshot=True)
+    details={}
+    _,message=evaluate(state,data,time.time(),snapshot=True,details=details)
+    message=briefing_card(message,details,state.get('last_briefing'),'TEST — Scheduled briefing preview')
     print(message,flush=True)
     push(message,test=True)
     print('ntfy confirmed priority 5 (max). Check the locked phone for delivery and sound.')
 
-def push(message,*,test=False):
-    title='SONAR TEST | Gold fundamentals' if test else 'SONAR BREAKING | Gold fundamentals'
+def push(message,*,test=False,briefing=None):
+    title=('SONAR TEST | Gold fundamentals' if test else
+           'SONAR | '+briefing if briefing else 'SONAR BREAKING | Gold fundamentals')
     headers={'Title':title,'Priority':'max','Markdown':'yes',
              'Content-Type':'text/plain; charset=utf-8','User-Agent':'SONAR/2.2'}
     if opt('NTFY_TOKEN'): headers['Authorization']='Bearer '+opt('NTFY_TOKEN')
@@ -786,6 +867,8 @@ def push(message,*,test=False):
         warning='ntfy accepted the message but did not confirm maximum priority'
         if test: raise FeedError(warning)
         log(warning)
+    else:
+        log('ntfy confirmed priority 5 (max)')
 
 def cycle(check=False):
     state=json.loads(STATE.read_text(encoding='utf8')) if STATE.exists() else {}
@@ -795,7 +878,8 @@ def cycle(check=False):
         return
     data=readfeeds(state,now,check)
     now=time.time()
-    events,summary=evaluate(state,data,now,check,snapshot=not check)
+    details={}
+    events,summary=evaluate(state,data,now,check,snapshot=not check,details=details)
     if check:
         log(len(events),'potential events. No push.'); return
     if not weekday(now): return
@@ -823,6 +907,15 @@ def cycle(check=False):
             del pending[k]
         save(STATE,state)
         log('ntfy accepted',len(keys),'events')
+    due=briefing_slot(now)
+    previous=state.get('last_briefing') or {}
+    if due and due[0]>previous.get('slot',''):
+        slot,label=due
+        message=briefing_card(summary,details,previous,label)
+        push(message,briefing=label)
+        state['last_briefing']={**details,'slot':slot}
+        save(STATE,state)
+        log('ntfy accepted scheduled briefing',label,slot,'priority max requested')
     if failed: raise FeedError('All primary scan feeds failed. Check feed errors above.')
 
 def run_once():
@@ -919,7 +1012,7 @@ def tests():
     assert 'Missing data' in scorecard([None,0,0,0,0,0,0],now,[],{},None)
     with tempfile.TemporaryDirectory() as folder:
         target=Path(folder)/'state.json'
-        with patch.dict(globals(),{'STATE':target,'readfeeds':lambda *args:{'^VIX':q}}), patch.object(time,'time',return_value=now+120):
+        with patch.dict(globals(),{'STATE':target,'readfeeds':lambda *args:{'^VIX':q}}), patch.object(time,'time',return_value=now+120), patch(__name__+'.briefing_slot',return_value=None):
             with patch(__name__+'.push',side_effect=ConnectionError):
                 try: cycle()
                 except ConnectionError: pass
@@ -950,7 +1043,7 @@ def tests():
         simulated['^VIX']=dict(price=112,previous=100,at=at)
         with patch.dict(os.environ,{'NTFY_TOPIC':'sonar-gold-test'}), patch(__name__+'.STATE',target), \
              patch(__name__+'.readfeeds',return_value=simulated), patch(__name__+'.build_opener') as opener, \
-             patch(__name__+'.log'), patch.object(time,'time',return_value=now):
+             patch(__name__+'.log'), patch.object(time,'time',return_value=now), patch(__name__+'.briefing_slot',return_value=None):
             post=opener.return_value.open
             post.return_value.__enter__.return_value.read.return_value=b'{"id":"simulated","priority":5}'
             cycle()
@@ -964,6 +1057,52 @@ def tests():
             assert all('| '+name+' | 🟢 Bullish | +1 |' in message for name in ('US 10Y','DXY','VIX','GLD'))
             assert all('| '+name+' | ⚪ Neutral | 0 |' in message for name in ('Fed/data','Oil','Central banks'))
             assert '^VIX' in message and 'https://' in message and message.count('Trading Takeaway')==1
+    # Scheduled reports are independent of event triggers; retry failed sends,
+    # suppress duplicate successful reports, and compare consecutive snapshots.
+    pre=stamp('2026-12-24T18:02:00+05:30')
+    post_time=stamp('2026-12-24T22:47:00+05:30')
+    assert briefing_slot(pre)[1]=='Pre-NY Session Briefing'
+    assert briefing_slot(post_time)[1]=='Post-NY Session Wrap'
+    assert briefing_slot(pre-180) is None and briefing_slot(pre+91*60) is None
+    assert briefing_slot(pre+2*86400) is None
+    with tempfile.TemporaryDirectory() as folder:
+        target=Path(folder)/'state.json'
+        save(target,{'cache':{'holdings':[pre,['2026-12-24','1']]}})
+        def briefing_quotes(at_time,dxy):
+            when=DT.fromtimestamp(at_time,IST).isoformat()
+            return {'^TNX':dict(price=4.1,previous=4.2,at=when),
+                    'DX-Y.NYB':dict(price=dxy,previous=100,at=when),
+                    '^VIX':dict(price=100,previous=100,at=when)}
+        with patch.dict(os.environ,{'NTFY_TOPIC':'sonar-gold-test'}), patch(__name__+'.STATE',target), \
+             patch(__name__+'.readfeeds',return_value=briefing_quotes(pre,99)) as feeds, \
+             patch(__name__+'.build_opener') as opener, patch(__name__+'.log'), \
+             patch.object(time,'time',return_value=pre) as fake_time:
+            post=opener.return_value.open
+            post.return_value.__enter__.return_value.read.return_value=b'{"id":"simulated","priority":5}'
+            post.side_effect=ConnectionError
+            try: cycle()
+            except ConnectionError: pass
+            else: raise AssertionError('scheduled delivery failure did not propagate')
+            assert 'last_briefing' not in json.loads(target.read_text(encoding='utf8'))
+            post.side_effect=None
+            cycle()
+            first=post.call_args.args[0]
+            assert 'Pre-NY Session Briefing' in first.get_header('Title')
+            assert first.get_header('Priority')=='max' and first.get_header('Markdown')=='yes'
+            assert 'No previous ntfy briefing saved' in first.data.decode('utf8')
+            cycle()
+            assert post.call_count==2
+            fake_time.return_value=post_time
+            feeds.return_value=briefing_quotes(post_time,101)
+            cycle()
+            second=post.call_args.args[0]
+            body=second.data.decode('utf8')
+            assert post.call_count==3 and 'Post-NY Session Wrap' in second.get_header('Title')
+            assert 'DXY: Bullish → Bearish' in body and 'Weighted score' in body
+            assert 'Trading Takeaway' in body and '| Central banks |' in body
+            assert body.count('Trading Takeaway')==1 and len(second.data)<=4000
+            cycle()
+            assert post.call_count==3
     from zipfile import ZipFile
     buf=io.BytesIO()
     with ZipFile(buf,'w') as archive:
@@ -1000,7 +1139,7 @@ def main():
     parser=argparse.ArgumentParser(description='SONAR • weekday IST macro alerts')
     group=parser.add_mutually_exclusive_group()
     for arg in ['setup','test','check','self-test']: group.add_argument('--'+arg,action='store_true')
-    group.add_argument('--once',action='store_true',help='Run one weekday IST scan, send qualifying alerts and exit')
+    group.add_argument('--once',action='store_true',help='Run one weekday IST scan, send qualifying alerts and due briefings, then exit')
     parser.add_argument('--topic',help='Override ntfy topic for this run only')
     args=parser.parse_args()
     if args.topic: os.environ['NTFY_TOPIC']=args.topic
