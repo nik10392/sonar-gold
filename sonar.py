@@ -50,9 +50,11 @@ Quote context up to 36 hours, or 96 hours across a weekend. Older than
 180 s is labelled context, never an independent price trigger. TNX/WTI must
 be within 24 hours of each other for the oil override. An already exceeded threshold
 on startup counts once. Print/news/auction catch-up and retry horizon 15 min.
-Weekday ntfy briefings are due at 18:00 and 22:45 IST, with a 90-minute
-catch-up window. The last delivered briefing in the persistent state is the
-comparison baseline. Scheduled briefings send even without breaking events.
+Weekday ntfy briefings are due at 14:30, 18:00 and 22:45 IST, with independent
+post_asia, pre_ny and post_ny state keys and 90-minute catch-up windows.
+Post-Asia compares the prior weekday's actual Post-NY wrap; the evening
+briefings retain their original comparison sequence. No new breaking triggers.
+Scheduled briefings send even without breaking events.
 Use --check after changing integrations. GitHub scheduling is best effort.
 
 OPTIONAL LOCAL DATA. Only use known, verified values. Replace historical
@@ -274,7 +276,7 @@ def parse_holdings(raw):
             val=D(re.sub(r'[,\s]','',str(row[col])))
             if val.is_finite() and 1<val<10000: vals[date]=val
         except (ValueError,ArithmeticError): continue
-    return pair_delta(vals,'SPDR tonnes')
+    return pair_delta(vals,'SPDR tonnes')+[str(vals[max(vals)])]
 
 def pair_delta(vals,label):
     days=sorted(vals)
@@ -475,12 +477,15 @@ def result_rows(schedule,headlines,now):
                                  actual=m[1],forecast=m[2],source=url))
                 break
     return rows
-def corroborated(live,other,now):
+def corroborated(live,other,now,window=900):
     out=[]
     for title,t,url in live:
-        if not fresh(t,now,900) or re.search(OPINION,title,re.I): continue
+        if not fresh(t,now,window) or re.search(OPINION,title,re.I): continue
         for second,t2,url2 in other:
-            if not fresh(t2,now,900) or re.search(OPINION,second,re.I): continue
+            if not fresh(t2,now,window) or re.search(OPINION,second,re.I): continue
+            # Only the retrospective briefing may search beyond the existing
+            # 15-minute alert horizon; require closely timed corroboration.
+            if window>900 and abs(t-t2)>900: continue
             # Require same event type and actors. Never infer a gold direction.
             def both(rx): return all(re.search(rx,s,re.I) for s in (title,second))
             actors=[a for a in ('iran','israel','russia','ukraine','lebanon','gaza','yemen','syria','china','taiwan','pakistan','india','hormuz') if both(r'\b'+a+r'\b')]
@@ -704,7 +709,7 @@ def evaluate(state,data,now,check=False,*,snapshot=False,details=None):
         if details is not None:
             details.update(factors=factors,prices=prices,at=now,
                            fed_votes=fedvotes,oil_synced=oil_synced,
-                           holdings=state['cache']['holdings'][1][:2] if holdings_date else None,
+                           holdings=state['cache']['holdings'][1][:3] if holdings_date else None,
                            central_banks=str(tonnes) if cb_report else None)
         return events,scorecard(factors,now,defaults,{s:times[s] for s in older},holdings_date)
     if check:
@@ -773,23 +778,77 @@ def breaking_card(card,lines,links):
             msg+='\n\n'+link
     return msg+footer
 
-BRIEFING_SLOTS=((18,0,'Pre-NY Session Briefing'),(22,45,'Post-NY Session Wrap'))
+BRIEFING_SLOTS=((14,30,'Post-Asia / Early London Briefing','post_asia'),
+                (18,0,'Pre-NY Session Briefing','pre_ny'),
+                (22,45,'Post-NY Session Wrap','post_ny'))
 BRIEFING_FACTOR_NAMES=('US 10Y','DXY','Fed/data','VIX','Oil','GLD','Central banks')
 
 def briefing_slot(now):
     """Weekdays, at or after the requested IST time; retry for 90 minutes."""
     if not weekday(now): return None
     dt=DT.fromtimestamp(now,IST)
-    for hour,minute,label in reversed(BRIEFING_SLOTS):
+    for hour,minute,label,key in reversed(BRIEFING_SLOTS):
         due=dt.replace(hour=hour,minute=minute,second=0,microsecond=0)
         if fresh(due.timestamp(),now,90*60):
-            return due.isoformat(timespec='minutes'),label
+            return due.isoformat(timespec='minutes'),label,key
     return None
 
-def briefing_card(card,details,previous,slot_label):
+def migrate_briefings(state):
+    """Preserve existing delivered-slot markers and evening comparison state."""
+    legacy=state.get('last_briefing') or {}
+    try:
+        dt=DT.fromisoformat(legacy['slot']).astimezone(IST)
+        for hour,minute,_,key in BRIEFING_SLOTS:
+            if key!='post_asia' and (dt.hour,dt.minute)==(hour,minute):
+                if legacy['slot']>(state.get(key) or {}).get('slot',''):
+                    state[key]=legacy.copy()
+    except (KeyError,TypeError,ValueError): pass
+
+def expected_post_ny(now):
+    day=DT.fromtimestamp(now,IST).date()-timedelta(days=1)
+    while day.weekday()>4: day-=timedelta(days=1)
+    return DT.combine(day,DT.min.time(),IST).replace(hour=22,minute=45)
+
+def post_asia_baseline(state,now):
+    expected=expected_post_ny(now)
+    candidate=state.get('post_ny') or {}
+    # Never substitute pre-NY, Post-Asia, an old wrap from the wrong weekday,
+    # or a simulated/manual test for the previous scheduled Post-NY snapshot.
+    if candidate.get('slot')==expected.isoformat(timespec='minutes'):
+        return candidate,expected
+    return None,expected
+
+def remember_macro_news(state,data,now):
+    """Archive only verified news for retrospective briefings, never alerts."""
+    history=state.setdefault('macro_headlines',{})
+    horizon=7*86400
+    for key,row in list(history.items()):
+        if not fresh(row['at'],now,horizon): del history[key]
+    rows=list(data.get('fed',[]))+list(data.get('bridge',{}).get('news',[]))
+    # Overnight RSS context can be older than a breaking alert's 15 minutes.
+    # This list is private to the retrospective briefing, never evaluate().
+    rows+=corroborated(data.get('live',[]),data.get('world',[])+data.get('business',[]),now,window=horizon)
+    for row in rows:
+        try:
+            t=stamp(row['at'])
+            if not fresh(t,now,horizon) or not news_ok(row): continue
+            key=str(row['id'])
+            history[key]=dict(at=t,kind=row['kind'],headline=row['headline'][:180],
+                              sources=row['sources'][:2])
+        except (KeyError,ValueError,TypeError): continue
+    # Bounded storage; preserve the most recent 120 verified items.
+    if len(history)>120:
+        state['macro_headlines']=dict(sorted(history.items(),key=lambda p:p[1]['at'],reverse=True)[:120])
+
+def overnight_news(state,cutoff,now):
+    return sorted((row for row in state.get('macro_headlines',{}).values()
+                   if cutoff<row['at']<=now),key=lambda row:row['at'],reverse=True)
+
+def briefing_card(card,details,previous,slot_label,*,asia_expected=None,headlines=()):
     """Use the identical seven-factor scorecard, then add compact gold context."""
     prices=details['prices']
     f=details['factors']
+    is_asia=asia_expected is not None
     def quote_text(symbol,label):
         q=prices.get(symbol)
         if not q: return label+' unavailable'
@@ -806,6 +865,8 @@ def briefing_card(card,details,previous,slot_label):
               else 'oil/yields not synchronized; neutral by rule')
     holdings=details.get('holdings')
     flow=(f'GLD {D(holdings[1]):+.2f} t ({holdings[0]})' if holdings else 'GLD tonnage unavailable')
+    if is_asia and holdings and len(holdings)>=3:
+        flow+=f'; total {D(holdings[2]):.2f} t'
     cb=details.get('central_banks')
     bank=(f'CB {D(cb):+.2f} t; {effect(f[6])}' if cb is not None else 'CB neutral: no fresh reserve input')
     explanation=[f'**{slot_label}**','**Gold fundamentals**',
@@ -813,12 +874,13 @@ def briefing_card(card,details,previous,slot_label):
         f'- {fed_text}. Fed repricing can change the direction of yields and USD.',
         f'- {quote_text("^VIX","VIX")} — {effect(f[3])}; {quote_text("CL=F","WTI")} — {oil_text}. Oil inflation is not automatically bullish for gold.',
         f'- {flow} — {effect(f[5])}; {bank}. Physical and institutional demand is a slower driver.']
-    explanation.append('**Changes since previous ntfy briefing**')
+    explanation.append('**Overnight changes since Post-NY wrap**' if is_asia else '**Changes since previous ntfy briefing**')
     if previous and len(previous.get('factors',[]))==7:
         arrow={-1:'Bearish',0:'Neutral',1:'Bullish',None:'Missing'}
         prev_f=previous['factors']
         shifts=[f'{name}: {arrow[old]} → {arrow[new]}' for name,old,new in zip(BRIEFING_FACTOR_NAMES,prev_f,f) if old!=new]
-        explanation.append(clock(previous['at'])+' — '+('; '.join(shifts) if shifts else 'All seven votes unchanged.'))
+        reference=('Scheduled '+asia_expected.strftime('%d %b %H:%M IST')+'; actual snapshot '+clock(previous['at'])) if is_asia else clock(previous['at'])
+        explanation.append(reference+' — '+('; '.join(shifts) if shifts else 'All seven votes unchanged.'))
         old_total,new_total=weighted(prev_f)[3],weighted(f)[3]
         if old_total is not None and new_total is not None:
             explanation.append(f'Weighted score {float(old_total):+.3f} → {float(new_total):+.3f}; change {float(new_total-old_total):+.3f}.')
@@ -826,19 +888,55 @@ def briefing_card(card,details,previous,slot_label):
         moves=[]
         for symbol,label in [('^TNX','10Y'),('DX-Y.NYB','DXY'),('^VIX','VIX'),('CL=F','WTI')]:
             a,b=previous_prices.get(symbol),prices.get(symbol)
-            if not a or not b or b['at']<=a['at']: continue
+            if not a or not b:
+                if is_asia: moves.append(label+' comparison unavailable')
+                continue
+            if b['at']<=a['at']:
+                if is_asia: moves.append(label+' no newer quote ('+clock(b['at'])+')')
+                continue
             prior,latest=D(a['price']),D(b['price'])
             if prior<=0: continue
-            if symbol=='^TNX': moves.append(f'{label} {(latest-prior)*100:+.1f} bp')
-            else: moves.append(f'{label} {(latest/prior-1)*100:+.2f}%')
+            span=f' {prior:.3f}→{latest:.3f}' if is_asia and symbol=='^TNX' else f' {prior:.2f}→{latest:.2f}' if is_asia else ''
+            if symbol=='^TNX': moves.append(f'{label}{span} ({(latest-prior)*100:+.1f} bp)' if is_asia else f'{label} {(latest-prior)*100:+.1f} bp')
+            else: moves.append(f'{label}{span} ({(latest/prior-1)*100:+.2f}%)' if is_asia else f'{label} {(latest/prior-1)*100:+.2f}%')
         if moves: explanation.append('Newer quotes vs prior snapshot: '+', '.join(moves)+'.')
         else: explanation.append('No newer comparable market quotes.')
+        if is_asia:
+            old_holdings=previous.get('holdings')
+            if not old_holdings or not holdings:
+                explanation.append('GLD: dated physical holdings comparison unavailable.')
+            elif holdings[0]<=old_holdings[0]:
+                explanation.append('GLD: no newer tonnage observation ('+holdings[0]+'); daily flow is not a new overnight change.')
+            elif len(old_holdings)>=3 and len(holdings)>=3:
+                old_t,new_t=D(old_holdings[2]),D(holdings[2])
+                explanation.append(f'GLD physical tonnes: {old_t:.2f} ({old_holdings[0]}) → {new_t:.2f} ({holdings[0]}), {new_t-old_t:+.2f} t.')
+            else:
+                explanation.append(f'GLD daily flow: {D(old_holdings[1]):+.2f} t ({old_holdings[0]}) → {D(holdings[1]):+.2f} t ({holdings[0]}); exact holdings difference unavailable.')
     else:
-        explanation.append('No previous ntfy briefing saved; this starts the comparison baseline.')
-    msg=breaking_card(card,explanation,[])
+        if is_asia: explanation.append('No saved Post-NY wrap for '+asia_expected.strftime('%d %b %H:%M IST')+'; cannot calculate actual overnight differences. Current readings/score use the existing prior-close baseline.')
+        else: explanation.append('No previous ntfy briefing saved; this starts the comparison baseline.')
+    links=[]
+    if is_asia:
+        explanation.append('**Overnight verified Fed / OPEC+ / war news**')
+        if not headlines:
+            explanation.append('No qualifying verified new headline found in the monitored feeds; coverage can be incomplete.')
+        else:
+            for news in headlines[:3]:
+                channel={'fed':'Watch yield/USD repricing for gold.', 'opec+':'Oil may affect inflation and yields; apply override.',
+                         'war':'Watch safe-haven demand versus oil/yields.'}[news['kind']]
+                explanation.append(f'- {clock(news["at"])} {news["kind"].upper()}: {news["headline"]} — {channel}')
+                links.extend(news['sources'][:1])
+            if len(headlines)>3: explanation.append(f'{len(headlines)-3} more verified items; showing the three most recent.')
+    msg=breaking_card(card,explanation,links)
     # ntfy.sh's payload cap is 4096 bytes. Preserve the seven-factor table/footer.
     if len(msg.encode('utf8'))>4000:
-        msg=breaking_card(card,explanation[:6]+['Comparison available next briefing; condensed for delivery.'],[])
+        if is_asia:
+            # Keep the overnight comparison and newest headline even if long
+            # headlines exceed the service cap. The scorecard remains intact.
+            compare_at=explanation.index('**Overnight changes since Post-NY wrap**')
+            news_at=explanation.index('**Overnight verified Fed / OPEC+ / war news**')
+            msg=breaking_card(card,explanation[:2]+explanation[compare_at:news_at+2],links[:1])
+        else: msg=breaking_card(card,explanation[:6]+['Comparison available next briefing; condensed for delivery.'],[])
     return msg
 
 def test_snapshot():
@@ -883,6 +981,8 @@ def cycle(check=False):
     if check:
         log(len(events),'potential events. No push.'); return
     if not weekday(now): return
+    migrate_briefings(state)
+    remember_macro_news(state,data,now)
     failed=not any(k in data for k in (*SYMS,'fed','auctions','live','world','business'))
     pending=state.setdefault('pending',{})
     for key,t,text,url in events:
@@ -908,12 +1008,20 @@ def cycle(check=False):
         save(STATE,state)
         log('ntfy accepted',len(keys),'events')
     due=briefing_slot(now)
-    previous=state.get('last_briefing') or {}
-    if due and due[0]>previous.get('slot',''):
-        slot,label=due
-        message=briefing_card(summary,details,previous,label)
+    if due and due[0]>(state.get(due[2]) or {}).get('slot',''):
+        slot,label,key=due
+        if key=='post_asia':
+            previous,expected=post_asia_baseline(state,now)
+            cutoff=previous['at'] if previous else expected.timestamp()
+            message=briefing_card(summary,details,previous,label,asia_expected=expected,
+                                  headlines=overnight_news(state,cutoff,now))
+        else:
+            # Post-Asia must not replace the evening sequence's baseline.
+            previous=state.get('last_briefing') or {}
+            message=briefing_card(summary,details,previous,label)
         push(message,briefing=label)
-        state['last_briefing']={**details,'slot':slot}
+        state[key]={**details,'slot':slot}
+        if key!='post_asia': state['last_briefing']=state[key].copy()
         save(STATE,state)
         log('ntfy accepted scheduled briefing',label,slot,'priority max requested')
     if failed: raise FeedError('All primary scan feeds failed. Check feed errors above.')
@@ -1065,6 +1173,13 @@ def tests():
     assert briefing_slot(post_time)[1]=='Post-NY Session Wrap'
     assert briefing_slot(pre-180) is None and briefing_slot(pre+91*60) is None
     assert briefing_slot(pre+2*86400) is None
+    asia=stamp('2026-12-25T14:32:00+05:30')
+    assert briefing_slot(asia)[2]=='post_asia'
+    assert briefing_slot(asia-120)[2]=='post_asia'
+    assert briefing_slot(asia-121) is None
+    assert briefing_slot(asia+88*60)[2]=='post_asia'
+    assert briefing_slot(asia+88*60+1) is None
+    assert expected_post_ny(stamp('2026-12-28T14:30:00+05:30')).isoformat(timespec='minutes')=='2026-12-25T22:45+05:30'
     with tempfile.TemporaryDirectory() as folder:
         target=Path(folder)/'state.json'
         save(target,{'cache':{'holdings':[pre,['2026-12-24','1']]}})
@@ -1103,6 +1218,45 @@ def tests():
             assert body.count('Trading Takeaway')==1 and len(second.data)<=4000
             cycle()
             assert post.call_count==3
+            # Prior wrap is the only valid baseline. A misleading, more recent
+            # pre-NY or prior Post-Asia snapshot must not replace it.
+            saved=json.loads(target.read_text(encoding='utf8'))
+            assert saved['pre_ny']['slot'].endswith('18:00+05:30')
+            assert saved['post_ny']['slot'].endswith('22:45+05:30')
+            evening_baseline=saved['last_briefing'].copy()
+            saved['post_ny']['holdings']=['2026-12-24','1','1000.00']
+            saved['cache']['holdings']=[asia,['2026-12-25','2.5','1002.50']]
+            save(target,saved)
+            fake_time.return_value=asia
+            overnight=dict(id='overnight',at=DT.fromtimestamp(asia-7200,IST).isoformat(),kind='opec+',breaking=True,verified=True,
+                           headline='OPEC+ confirms output cut',sources=['https://a.example/news','https://b.example/news'])
+            asia_quotes=briefing_quotes(asia,99)
+            asia_quotes['fed']=[overnight]
+            feeds.return_value=asia_quotes
+            cycle()
+            req=post.call_args.args[0]
+            body=req.data.decode('utf8')
+            assert post.call_count==4 and 'Post-Asia / Early London Briefing' in req.get_header('Title')
+            assert req.get_header('Priority')=='max' and req.get_header('Markdown')=='yes'
+            assert 'Overnight changes since Post-NY wrap' in body and '24 Dec 22:45 IST' in body
+            assert 'DXY: Bearish → Bullish' in body and 'GLD physical tonnes:' in body and '+2.50 t' in body
+            assert 'OPEC+ confirms output cut' in body and 'https://a.example/news' in body
+            assert len(req.data)<=4000 and '| Central banks |' in body
+            saved=json.loads(target.read_text(encoding='utf8'))
+            assert saved['post_asia']['slot']=='2026-12-25T14:30+05:30'
+            assert saved['last_briefing']==evening_baseline and saved['post_ny']['slot'].endswith('22:45+05:30')
+            cycle()
+            assert post.call_count==4
+            # Keep the 6 PM baseline on Post-NY (not the intervening 2:30 report).
+            fake_time.return_value=asia+210*60
+            feeds.return_value=briefing_quotes(asia+210*60,101)
+            cycle()
+            assert post.call_count==5 and 'Pre-NY Session Briefing' in post.call_args.args[0].get_header('Title')
+            assert 'All seven votes unchanged.' in post.call_args.args[0].data.decode('utf8')
+            legacy={'last_briefing':evening_baseline}
+            migrate_briefings(legacy)
+            assert post_asia_baseline(legacy,asia)[0]==evening_baseline
+            assert post_asia_baseline({'pre_ny':evening_baseline},asia)[0] is None
     from zipfile import ZipFile
     buf=io.BytesIO()
     with ZipFile(buf,'w') as archive:
@@ -1112,7 +1266,7 @@ def tests():
         <row><c r="A2"><v>45001</v></c><c r="D2"><v>1001.2</v></c></row>
         <row><c r="A3"><v>45000</v></c><c r="D3"><v>1000.1</v></c></row>
         </sheetData></worksheet>''')
-    assert parse_holdings(buf.getvalue())==['2023-03-16','1.1']
+    assert parse_holdings(buf.getvalue())==['2023-03-16','1.1','1001.2']
     assert parse_holdings(b'Date,Gold tonnes\n2026-12-01,"1,001.2"\n2026-12-02,999.1\n')[1]=='-2.1'
     assert fred_csv('observation_date,DFII10\n2026-12-01,1.2\n2026-12-02,.\n2026-12-03,1.4')[1]=='0.2'
     xml='<feed>'+''.join(f'<properties><NEW_DATE>2026-12-0{i}</NEW_DATE><TC_10YEAR>{i}.1</TC_10YEAR></properties>' for i in (1,2))+'</feed>'
