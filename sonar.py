@@ -1,0 +1,997 @@
+#!/usr/bin/env python3
+"""SONAR | Gold fundamentals only • Python 3.11+
+Windows: python -m pip install yfinance tzdata
+python sonar.py --setup       generate an unguessable ntfy.sh topic locally
+Subscribe to that topic in ntfy, then run:
+python sonar.py --test        max-priority seven-factor snapshot, even when quiet
+python sonar.py --check       read feeds, show coverage, no push or state changes
+python sonar.py --self-test   offline simulated tests
+python sonar.py               max-priority breaking scorecards, checks every 60 seconds
+python sonar.py --once        one weekday scan, notify only on triggers, then exit
+For GitHub Actions set NTFY_TOPIC (and optional NTFY_TOKEN) as secrets.
+Keep sonar-state.json across runs for duplicate suppression and pending retries.
+Never upload local config, state, keys or personal inputs to the repository.
+
+Local files beside script: sonar-config.json, sonar-state.json, optional inputs.json.
+Environment variables override config. Protect these files. Never share the topic.
+An unreserved ntfy topic is accessible to anyone knowing its name. Use a reserved
+topic and NTFY_TOKEN for access controls. No brokerage credentials or orders.
+
+Free public feeds only. Install Python 3.11+ and run:
+python -m pip install yfinance tzdata
+python sonar.py --test --topic sonar-gold-test
+--topic overrides the saved topic for this process only. For normal use, run
+--setup and subscribe to the random topic. This is a personal, unofficial tool.
+Only one copy should run at a time. No paid APIs or market credentials.
+Forex Factory JSON/XML supplies a weekly schedule (hourly cache). An event
+requires a published actual, or a matched investingLive result headline. No
+schedule-only pushes. Fed monetary RSS is primary. War/OPEC+ items require
+matched reporting across investingLive and another publisher; heuristic matching
+can miss or misclassify events. Check source links. RSS and yfinance can lag.
+Yahoo GLD share price is context only. SPDR tonnage is the flow vote.
+A Treasury result requires a published high yield, and scoring needs a verified
+pre-close WI quote. The optional local inputs.json supports free manually entered
+WGC net purchase figures and WI snapshots; no feed is assumed for unavailable data.
+No automated FedWatch probabilities. Quiet Fed and CB votes default to zero.
+Oil defaults to zero if either quote is unavailable or the pair is too far apart.
+Default CL=F is a continuous proxy and may jump on rollover. Set STRICT_WTI
+to "1" to require a named contract instead.
+
+SCORING DEFAULTS (adjust these if your trading definitions differ)
+Gold-positive signs: falling TNX, falling dollar, rising VIX, net GLD additions,
+positive central bank net tonnes. Fed factor = sign of the sum of one vote per
+US print/auction for 60 minutes when available. Higher unemployment votes +1. Other selected above-consensus prints
+vote -1. Unchanged prints vote zero. No oil override or a 0 to 1.5 bp auction
+tail votes zero when verified. Daily DFII10 and S&P are diagnostic context.
+T1 = mean(rates, DXY, Fed/data/auctions), T2 = mean(risk/VIX, oil/geopolitics),
+T3 = mean(GLD, central banks). Overall = 50/30/20, unless T1 and T2 oppose.
+No partial reweighting. A question mark means missing. Signals are heuristic.
+Quote context up to 36 hours, or 96 hours across a weekend. Older than
+180 s is labelled context, never an independent price trigger. TNX/WTI must
+be within 24 hours of each other for the oil override. An already exceeded threshold
+on startup counts once. Print/news/auction catch-up and retry horizon 15 min.
+Use --check after changing integrations. The script does not send briefings.
+
+OPTIONAL LOCAL DATA. Only use known, verified values. Replace historical
+examples with the latest observations. WI yields are percentages keyed by CUSIP.
+inputs.json example (omit any unavailable key):
+{"central_banks":{"at":"2026-11-30T00:00:00Z","net_tonnes":12},
+ "wi":{"CUSIP":{"at":"2026-12-24T17:59:55Z","yield_pct":4.201}}}
+"""
+import argparse, csv, io, json, os, re, secrets, sys, time
+import xml.etree.ElementTree as ET
+from datetime import datetime as DT, timezone, timedelta
+from decimal import Decimal as D
+from fractions import Fraction as F
+from pathlib import Path
+from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
+from urllib.parse import quote, urlsplit
+from email.utils import parsedate_to_datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parent
+CFG, STATE = ROOT/'sonar-config.json', ROOT/'sonar-state.json'
+IST = timezone(timedelta(hours=5, minutes=30), 'IST')
+NY = ZoneInfo('America/New_York')
+UTC = timezone.utc
+SYMS = ['^TNX','DX-Y.NYB','^VIX','^GSPC','CL=F','GLD']
+FED = 'https://www.federalreserve.gov/feeds/press_monetary.xml'
+TREAS = 'https://www.treasurydirect.gov/TA_WS/securities/'
+FF = 'https://nfs.faireconomy.media/ff_calendar_thisweek.xml'
+GLD = 'https://api.spdrgoldshares.com/api/v1/historical-archive?product=gld&exchange=NYSE&lang=en'
+REAL_XML='https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml?data=daily_treasury_real_yield_curve&field_tdr_date_value='
+FRED = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=DFII10'
+LIVE='https://investinglive.com/feed/news'
+WORLD='https://feeds.bbci.co.uk/news/world/rss.xml'
+BUSINESS='https://feeds.bbci.co.uk/news/business/rss.xml'
+FFJSON=FF.replace('.xml','.json')
+
+C = json.loads(CFG.read_text(encoding='utf-8-sig')) if CFG.exists() else {}
+def opt(k): return os.environ.get(k) or C.get(k,'')
+def log(*args): print(DT.now(IST).isoformat(timespec='seconds'), *args, flush=True)
+def save(path, data):
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf8')
+    if os.name!='nt': tmp.chmod(0o600)
+    tmp.replace(path)
+def stamp(s):
+    d = DT.fromisoformat(str(s))
+    if d.tzinfo is None: raise ValueError('timezone required')
+    return d.timestamp()
+def clock(t): return DT.fromtimestamp(t,IST).strftime('%d %b %H:%M IST')
+def fresh(t,now,age):
+    return 0 <= now-t <= age
+def weekday(t): return DT.fromtimestamp(t,IST).weekday()<5
+def sign(n): return int(n>0)-int(n<0)
+def avg(seq):
+    return None if not seq or None in seq else sum(map(F,seq))/len(seq)
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*a,**kw): return None
+class FeedError(ValueError):
+    pass
+
+def reason(exc):
+    if isinstance(exc,FeedError): return str(exc)[:260]
+    if hasattr(exc,'code'): return f'HTTP {exc.code}'
+    return type(getattr(exc,'reason',exc)).__name__
+
+def fetch(url,token='',body=None,*,timeout=12,binary=False,accept='*/*'):
+    if not url.startswith('https://'): raise ValueError('HTTPS required')
+    headers={'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SONAR/2.1',
+             'Accept':accept,'Accept-Language':'en-US,en;q=0.9','Accept-Encoding':'identity'}
+    if url.startswith('https://api.spdrgoldshares.com/'):
+        headers['Referer']='https://www.spdrgoldshares.com/'
+    if token: headers['Authorization']='Bearer '+token
+    if body is not None: headers['Content-Type']='application/json'
+    req=Request(url,data=body,headers=headers)
+    op=build_opener(NoRedirect).open if token or body else urlopen
+    with op(req,timeout=timeout) as r:
+        raw=r.read(16000001)
+        if len(raw)>16000000: raise FeedError('response exceeds 16 MB')
+        if not raw.strip(): raise FeedError('empty response')
+        return raw if binary else raw.decode('utf-8-sig',errors='replace')
+
+def topic():
+    val=opt('NTFY_TOPIC')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{10,64}',val):
+        raise SystemExit('Configure NTFY_TOPIC or run --setup first')
+    return val
+def quote_time(t):
+    if hasattr(t,'timestamp'): return t.timestamp()
+    try:
+        value=float(t)
+        return value/1000 if value>1e11 else value
+    except (ValueError,TypeError): return stamp(t)
+
+def positive(v):
+    try:
+        n=D(str(v))
+        return n.is_finite() and n>0
+    except ArithmeticError: return False
+
+def yahoo(sym):
+    import yfinance as yf
+    s=(opt('WTI_CONTRACT') or sym) if sym=='CL=F' else sym
+    if sym=='CL=F' and s!=sym and not re.fullmatch(r'CL[FGHJKMNQUVXZ]\d{2}\.NYM',s):
+        raise ValueError('invalid WTI contract')
+    ticker=yf.Ticker(s)
+    try:
+        bars=ticker.history(period='1d',interval='1m',prepost=True,auto_adjust=False,timeout=18)
+    except Exception:
+        bars=None
+    m=ticker.history_metadata or {}
+    if m.get('symbol',s)!=s: raise FeedError('Yahoo symbol mismatch')
+    candidates=[]
+    if positive(m.get('regularMarketPrice')) and m.get('regularMarketTime') is not None:
+        try: candidates.append((quote_time(m['regularMarketTime']),m['regularMarketPrice'],'regular'))
+        except (ValueError,TypeError): pass
+    if bars is not None and not bars.empty:
+        closes=bars['Close'].dropna()
+        if len(closes) and positive(closes.iloc[-1]):
+            candidates.append((closes.index[-1].timestamp(),float(closes.iloc[-1]),'minute'))
+    # For equities an after-hours move is relative to the just-completed close.
+    # A pre-open close from yesterday still uses yesterday's previous close.
+    candidates=[x for x in candidates if x[0]<=time.time()+60]
+    prev=next((m[k] for k in ('previousClose','chartPreviousClose') if positive(m.get(k))),None)
+    if candidates and prev:
+        t,price,source=max(candidates,key=lambda x:x[0])
+        if source=='minute' and sym=='GLD' and candidates[0][2]=='regular' and t>candidates[0][0]:
+            local=DT.fromtimestamp(t,NY)
+            if local.hour<9 or (local.hour==9 and local.minute<30) or local.hour>=16:
+                prev=candidates[0][1]
+    else:
+        # Never manufacture a timestamp from a daily candle's midnight label.
+        if not candidates: raise FeedError('no timestamped Yahoo price')
+        t,price,source=max(candidates,key=lambda x:x[0])
+        history=ticker.history(period='1mo',interval='1d',auto_adjust=False,timeout=16)
+        older=[float(v) for d,v in history['Close'].dropna().items()
+               if d.date()<DT.fromtimestamp(t,NY).date() and positive(v)]
+        if not older: raise FeedError('no prior Yahoo close')
+        prev=older[-1]
+    return dict(at=DT.fromtimestamp(t,UTC).isoformat(),price=price,previous=prev,
+                contract=s,baseline_contract=s,source=source)
+
+def iso_day(value):
+    s=str(value).strip().strip('"')
+    if re.match(r'^\d{4}-\d\d-\d\d',s): return DT.fromisoformat(s[:10]).date().isoformat()
+    if re.fullmatch(r'\d{5}(?:\.\d+)?',s):
+        return (DT(1899,12,30)+timedelta(days=int(float(s)))).date().isoformat()
+    for fmt in ('%d-%b-%Y','%d-%b-%y','%m/%d/%Y','%m/%d/%y','%Y/%m/%d','%d %b %Y','%b %d, %Y','%Y%m%d'):
+        try: return DT.strptime(s,fmt).date().isoformat()
+        except ValueError: pass
+    raise ValueError('date')
+
+def xlsx_rows(raw):
+    from zipfile import ZipFile
+    with ZipFile(io.BytesIO(raw)) as z:
+        if sum(x.file_size for x in z.infolist())>96000000:
+            raise FeedError('oversized workbook')
+        strings=[]
+        if 'xl/sharedStrings.xml' in z.namelist():
+            for node in ET.fromstring(z.read('xl/sharedStrings.xml')).findall('{*}si'):
+                strings.append(''.join(n.text or '' for n in node.iterfind('.//{*}t')))
+        for sheet in z.namelist():
+            if not re.fullmatch(r'xl/worksheets/sheet\d+\.xml',sheet): continue
+            yield None
+            with z.open(sheet) as f:
+                for _,row in ET.iterparse(f,events=('end',)):
+                    if row.tag.split('}')[-1]!='row': continue
+                    fields=[]
+                    for cell in row.findall('{*}c'):
+                        i=0
+                        for ch in re.match('[A-Z]*',cell.get('r',''))[0]:
+                            i=i*26+ord(ch)-64
+                        if i>512: continue
+                        if i: fields.extend(['']*max(0,i-1-len(fields)))
+                        val=cell.findtext('{*}v','')
+                        if cell.get('t')=='s' and val: val=strings[int(val)]
+                        if cell.get('t')=='inlineStr':
+                            val=''.join(n.text or '' for n in cell.iterfind('.//{*}t'))
+                        fields.append(val)
+                    row.clear()
+                    yield fields
+
+def holdings_rows(raw):
+    if raw.startswith(b'PK'):
+        yield from xlsx_rows(raw)
+        return
+    if raw.lstrip().startswith((b'%PDF',b'<',b'\xd0\xcf')):
+        raise FeedError('expected SPDR XLSX/CSV, received PDF, HTML or legacy binary')
+    text=raw.decode('utf-16' if raw.startswith((b'\xff\xfe',b'\xfe\xff')) else 'utf-8-sig',errors='replace')
+    if text.lstrip().startswith(('{','[')):
+        obj=json.loads(text)
+        if isinstance(obj,dict): obj=obj.get('data',obj.get('results',[]))
+        if obj and isinstance(obj[0],dict):
+            yield list(obj[0])
+            for rec in obj: yield [rec.get(k,'') for k in obj[0]]
+        return
+    sample=next((line for line in text.splitlines() if 'tonne' in line.lower()),'')
+    delim=max([',','\t',';'],key=sample.count)
+    yield from csv.reader(io.StringIO(text),delimiter=delim)
+
+def parse_holdings(raw):
+    vals={}
+    col=None
+    datecol=0
+    for row in holdings_rows(raw):
+        if row is None: col=None; datecol=0; continue
+        if not row: continue
+        if col is None or 'tonne' in str(row).lower():
+            names=[re.sub('[^a-z]','',str(v).lower()) for v in row]
+            match=next((i for i,v in enumerate(names) if ('tonne' in v or 'metricton' in v)
+                        and not any(x in v for x in ('change','flow','delta','perday'))),None)
+            if match is not None:
+                col=match
+                datecol=next((i for i,v in enumerate(names) if v in ('date','asofdate','tradedate','navdate')),datecol)
+                continue
+        if col is None or len(row)<=max(col,datecol): continue
+        try:
+            date=iso_day(row[datecol])
+            val=D(re.sub(r'[,\s]','',str(row[col])))
+            if val.is_finite() and 1<val<10000: vals[date]=val
+        except (ValueError,ArithmeticError): continue
+    return pair_delta(vals,'SPDR tonnes')
+
+def pair_delta(vals,label):
+    days=sorted(vals)
+    if len(days)<2: raise FeedError(label+' needs two dated observations')
+    a,b=days[-2:]
+    return [b,str(vals[b]-vals[a])]
+
+def fred_csv(text):
+    vals={}
+    for row in csv.reader(io.StringIO(text)):
+        if len(row)<2: continue
+        try:
+            n=D(row[1].strip())
+            if n.is_finite(): vals[iso_day(row[0])]=n
+        except (ValueError,ArithmeticError): pass
+    return pair_delta(vals,'DFII10')
+
+def treasury_real(text):
+    vals={}
+    for item in ET.fromstring(text).iterfind('.//{*}properties'):
+        fields={c.tag.split('}')[-1].upper():c.text for c in item}
+        try:
+            n=D(fields.get('TC_10YEAR') or fields.get('BC_10YEAR') or '')
+            if n.is_finite(): vals[iso_day(fields.get('NEW_DATE') or fields.get('DATE'))]=n
+        except (ValueError,ArithmeticError): pass
+    return pair_delta(vals,'Treasury 10Y real')
+
+def daily(url):
+    errors=[]
+    if url==GLD:
+        for target in (GLD, GLD.split('?')[0]):
+            try:
+                return parse_holdings(fetch(target,timeout=20,binary=True,accept='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv,*/*'))
+            except Exception as e: errors.append(reason(e))
+    else:
+        today=DT.now(NY).date()
+        try:
+            return fred_csv(fetch(FRED+'&cosd='+str(today-timedelta(days=45)),timeout=22,accept='text/csv,*/*'))
+        except Exception as e: errors.append(reason(e))
+        try:
+            dt='all' if today.timetuple().tm_yday<10 else str(today.year)
+            result=treasury_real(fetch(REAL_XML+dt,timeout=16,accept='application/xml,*/*'))
+            log('DFII10 unavailable, using Treasury 10Y real yield',result[0])
+            return result+['US Treasury real curve']
+        except Exception as e: errors.append(reason(e))
+    raise FeedError(' / '.join(errors))
+
+def local_values():
+    path=ROOT/'inputs.json'
+    if not path.exists(): return {}
+    raw=json.loads(path.read_text(encoding='utf-8-sig'))
+    return {k:raw[k] for k in ('wi','central_banks') if k in raw}
+def auction_rows(text):
+    from html.parser import HTMLParser
+    class Table(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.rows=[]; self.cells=[]; self.parts=[]
+        def handle_starttag(self,tag,attrs):
+            if tag=='tr': self.cells=[]
+            if tag in ('td','th'): self.parts=[]
+        def handle_data(self,s): self.parts.append(s)
+        def handle_endtag(self,tag):
+            if tag in ('td','th'): self.cells.append(''.join(self.parts).strip())
+            if tag=='tr' and self.cells: self.rows.append(self.cells)
+    if text.lstrip().startswith('<'):
+        table=Table()
+        table.feed(text)
+        for i,row in enumerate(table.rows):
+            if any(v.lower()=='cusip' for v in row):
+                return [dict(zip(row,r)) for r in table.rows[i+1:] if len(r)==len(row)]
+        raise FeedError('TreasuryDirect returned HTML without an auction table')
+    try: rows=json.loads(text)
+    except ValueError: raise FeedError('unrecognized Treasury response')
+    if isinstance(rows,dict):
+        for k in ('data','results','securities','items'):
+            if k in rows: rows=rows[k]; break
+        else:
+            if 'cusip' in {k.lower() for k in rows}: rows=[rows]
+    if not isinstance(rows,list): raise FeedError('auction records missing')
+    return rows
+
+def parse_auctions(text,day):
+    rows=auction_rows(text)
+    out=[]
+    valid=False
+    for row in rows:
+        if not isinstance(row,dict): continue
+        r={re.sub('[^a-z0-9]','',k.lower()):str(v).strip() for k,v in row.items() if v is not None}
+        def field(*keys): return next((r[k] for k in keys if r.get(k)),'')
+        rawdate=field('competitiveauctionclosedate','auctiondate')
+        if not rawdate: continue
+        try: dated=iso_day(rawdate)
+        except ValueError: continue
+        valid=True
+        if dated!=str(day): continue
+        term=field('originalsecurityterm','securityterm','securitytermyear')
+        match=re.fullmatch(r'(10|30)(?:[\s-]*(?:years?|yrs?))?(?:\s+(?:note|bond))?',term,re.I)
+        if not match: continue
+        term=int(match[1])
+        if field('securitytype','type').lower()!=('note' if term==10 else 'bond'): continue
+        if any(field(k).lower() in ('yes','y','true','1') for k in ('inflationprotected','inflationindexed','floatingrate')): continue
+        if 'tips' in field('securitydescription').lower(): continue
+        high=field('highyield').rstrip('%')
+        cusip=field('cusip')
+        if not cusip or not re.fullmatch(r'-?\d+(?:\.\d+)?',high): continue
+        raw=field('competitiveauctionclosetime','competitiveclosingtime','competitiveclosetime').upper().replace('.','')
+        raw=re.sub(r'\s+E[DS]?T$','',raw).strip()
+        for fmt in ('%I:%M %p','%H:%M:%S','%H:%M','%I:%M%p','%I:%M:%S %p','%I:%M:%S%p'):
+            try:
+                t=DT.combine(day,DT.strptime(raw,fmt).time(),NY)
+                break
+            except ValueError: pass
+        else:
+            log('Treasury close time unknown',cusip)
+            continue
+        out.append(dict(cusip=cusip,term=term,at=t.isoformat(),high_pct=high,
+                        btc=field('bidtocoverratio') or '?',source=TREAS+'auctioned'))
+    if rows and not valid: raise FeedError('no recognized auction date column')
+    return out
+
+def auctions(now):
+    day=DT.fromtimestamp(now,NY).date()
+    errors=[]
+    query=f'search?dateFieldName=auctionDate&startDate={day}&endDate={day}&pagesize=100&pagenum=0&format=json'
+    for path in (query,'auctioned'):
+        try:
+            return parse_auctions(fetch(TREAS+path,timeout=15,accept='application/json,text/html,*/*'),day)
+        except Exception as exc: errors.append(reason(exc))
+    raise FeedError(' / '.join(errors))
+
+def fed():
+    out=[]
+    for x in ET.fromstring(fetch(FED)).findall('.//item'):
+        title=x.findtext('title','')
+        if not re.search(r'FOMC statement|policy action|federal funds|discount rate|emergency|swap lines|monetary policy action|Federal Open Market Committee statement',title,re.I): continue
+        if re.search(r'minutes|schedule|transcript|preview',title,re.I): continue
+        link=x.findtext('link','')
+        out.append(dict(id=link,at=parsedate_to_datetime(x.findtext('pubDate')).isoformat(),kind='fed',
+                        headline=title,verified=True,breaking=True,primary=True,sources=[link]))
+    return out
+def family(title):
+    title=re.sub(r'non[- ]?farm (?:employment change|payrolls?)','NFP',title,flags=re.I)
+    for rx,name in [(r'core PCE','Core PCE'),(r'\bNFP\b','NFP'),(r'unemployment rate','Unemployment Rate'),
+                    (r'ISM.*(?:services|non.manufacturing)','ISM Services PMI'),
+                    (r'ISM.*manufacturing','ISM Manufacturing PMI'),
+                    (r'\bCPI\b','CPI'),(r'\bPPI\b','PPI'),
+                    (r'federal funds rate|fomc statement|fed rate decision','Fed rate decision')]:
+        if re.search(rx,title,re.I): return name
+def ff():
+    try:
+        raw=json.loads(fetch(FFJSON))
+        if not isinstance(raw,list) or not raw: raise ValueError('calendar unavailable')
+    except Exception:
+        raw=[]
+        for x in ET.fromstring(fetch(FF)).findall('.//event'):
+            r={a.tag:(a.text or '').strip() for a in x}
+            try:
+                d=DT.strptime(r['date']+' '+r['time'],'%m-%d-%Y %I:%M%p').replace(tzinfo=NY)
+            except (KeyError,ValueError): continue
+            r['date']=d.isoformat()
+            raw.append(r)
+    return [r for r in raw if r.get('country')=='USD' and family(r.get('title','')) and r.get('date')]
+def rss(url):
+    items=[]
+    for item in ET.fromstring(fetch(url)).findall('.//item'):
+        try:
+            title=' '.join(item.findtext('title','').split())
+            t=parsedate_to_datetime(item.findtext('pubDate')).timestamp()
+            link=item.findtext('link','').strip()
+            if title and link.startswith('https://'): items.append((title,t,link))
+        except (ValueError,TypeError,OverflowError): continue
+    if not items: raise ValueError('no dated RSS items')
+    return items
+OPINION=r'\b(opinion|analysis|forecasting|prediction|expects?|preview|rumou?r|might|could|outlook|what to expect|likely|unconfirmed|denies|speculation|proposes)\b|\?'
+def result_rows(schedule,headlines,now):
+    rows=[]
+    for r in schedule:
+        if not isinstance(r,dict): continue
+        try: t=stamp(r['date'])
+        except (KeyError,ValueError): continue
+        if not fresh(t,now,3600): continue
+        name=family(r['title'])
+        if not name: continue
+        if r.get('actual') not in (None,'','-'):
+            rows.append(dict(at=r['date'],name=name+' '+r['title'],actual=r['actual'],
+                             forecast=r.get('forecast'),source=FFJSON))
+            continue
+        for title,pt,url in headlines:
+            if not t-30<=pt<=t+900 or not fresh(pt,now,3600): continue
+            if re.search(OPINION,title,re.I) or not re.search(r'\b(?:US|USA|United States)\b',title.replace('U.S.','US'),re.I): continue
+            if family(title)!=name or name=='Fed rate decision': continue
+            if name in ('CPI','PPI') and ('core' in r['title'].lower())!=('core' in title.lower()): continue
+            # Only compare an explicit actual and consensus in the same headline.
+            m=re.search(r'(?<![\w.])([+-]?\d+(?:\.\d+)?[%KMB]?)\s*(?:(?:m/m|y/y|mom|yoy)\s*)?vs\.?\s*([+-]?\d+(?:\.\d+)?[%KMB]?)\s*(?:expected|exp\b|consensus|forecast)',title,re.I)
+            if m:
+                rows.append(dict(at=DT.fromtimestamp(pt,UTC).isoformat(),name=name,
+                                 actual=m[1],forecast=m[2],source=url))
+                break
+    return rows
+def corroborated(live,other,now):
+    out=[]
+    for title,t,url in live:
+        if not fresh(t,now,900) or re.search(OPINION,title,re.I): continue
+        for second,t2,url2 in other:
+            if not fresh(t2,now,900) or re.search(OPINION,second,re.I): continue
+            # Require same event type and actors. Never infer a gold direction.
+            def both(rx): return all(re.search(rx,s,re.I) for s in (title,second))
+            actors=[a for a in ('iran','israel','russia','ukraine','lebanon','gaza','yemen','syria','china','taiwan','pakistan','india','hormuz') if both(r'\b'+a+r'\b')]
+            kind=None
+            if both(r'\bOPEC') and both(r'output|production|supply'):
+                kind='opec+'
+                actions=['cut','rais|increas|boost','extend','unchanged|hold']
+            elif len(actors)>=2:
+                kind='war'
+                actions=['ceasefire agreed|agree.{0,15}ceasefire','invad|invasion','strikes|attack[s ]|bombard','declares war']
+            if not kind: continue
+            action=next((i for i,rx in enumerate(actions) if both(rx)),None)
+            if action is None: continue
+            key=kind+str(action)+','.join(actors)+str(int(max(t,t2)//3600))
+            out.append(dict(id=key,kind=kind,verified=True,breaking=True,
+                            at=DT.fromtimestamp(max(t,t2),UTC).isoformat(),
+                            headline=title,sources=[url,url2]))
+            break
+    return out
+def oil(w,y):
+    if w is None or y is None: return None
+    if w>D('1.5') and y>0: return -1
+    if w>0 and y<0: return 1
+    return None
+def auction_score(tail):
+    if tail is None: return None
+    return -1 if tail>D('1.5') else 1 if tail<0 else 0
+def weighted(f):
+    a,b,c=avg(f[:3]),avg(f[3:5]),avg(f[5:])
+    total=None if None in (a,b,c) else (5*a+3*b+2*c)/10
+    return a,b,c,total
+def verdict(f):
+    a,b,c,total=weighted(f)
+    if a is not None and b is not None and a*b<0:
+        return 'MIXED / CHOPPY — Wait for confirmation'
+    if total is None: return 'INCOMPLETE • no total'
+    return ('BULLISH' if total>0 else 'BEARISH' if total<0 else 'NEUTRAL')+f' {float(total):+.3f}'
+def change(q,now):
+    t=stamp(q['at'])
+    weekend=DT.fromtimestamp(t,NY).weekday() in (4,5,6) and DT.fromtimestamp(now,NY).weekday() in (5,6,0,1)
+    if not -60<=now-t<=(96 if weekend else 36)*3600: return None
+    if not positive(q['price']) or not positive(q['previous']): return None
+    p,b=D(str(q['price'])),D(str(q['previous']))
+    if b<=0 or p<=0: return None
+    return (p-b)*100/b
+def edge(symbol,p):
+    if symbol=='^VIX': return int(p>10)
+    return sign(p) if abs(p)>D('2.5') else 0
+def number(x):
+    m=re.fullmatch(r'([+-]?[\d.]+)\s*([KMB%]?)',str(x).strip().upper().replace(',',''))
+    if not m: return None
+    return D(m[1])*{'K':1000,'M':10**6,'B':10**9}.get(m[2],1),m[2]=='%'
+def release_rule(name):
+    if re.search(r'preview|forecast|expectation|ex food and energy prices index level',name,re.I): return None
+    if re.search(r'unemployment rate',name,re.I): return 1
+    if re.search(r'\b(CPI|PPI|NFP)\b|inflation rate|core PCE|non.?farm payrolls|ISM (?:non.manufacturing|manufacturing|services) (?:PMI|index)|(?:Fed|FOMC|Federal Reserve) (?:interest |funds )?rate decision',name,re.I):
+        return -1
+    return None
+def surprise(r):
+    mult=release_rule(r['name'])
+    a,b=number(r['actual']),number(r.get('forecast'))
+    if mult and a and b and a[1]==b[1]: return mult*sign(a[0]-b[0])
+def news_ok(r):
+    if r.get('kind') not in ('war','opec+','fed') or r.get('verified') is not True or r.get('breaking') is not True: return False
+    if re.search(r'\b(opinion|analysis|forecast|predicts?|prediction|preview|rumou?r|could|may|might|editorial|outlook)\b',r['headline'],re.I): return False
+    hosts={urlsplit(x).hostname.removeprefix('www.') for x in r['sources'] if x.startswith('https://') and urlsplit(x).hostname}
+    return len(hosts)>=2 or (len(hosts)==1 and r.get('primary') is True)
+def readfeeds(state,now,check):
+    cache=state.setdefault('cache',{})
+    tasks={'bridge':local_values,'fed':fed,'auctions':lambda:auctions(now),
+           'live':lambda:rss(LIVE),'world':lambda:rss(WORLD),'business':lambda:rss(BUSINESS)}
+    for s in SYMS: tasks[s]=lambda s=s:yahoo(s)
+    attempts=state.setdefault('attempts',{})
+    for k,fn in [('holdings',lambda:daily(GLD)),('real',lambda:daily(FRED)),('FF',ff)]:
+        if check or (now-cache.get(k,[0])[0]>3600 and now-attempts.get(k,0)>900):
+            attempts[k]=now
+            tasks[k]=fn
+    data={}
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        futures={pool.submit(fn):k for k,fn in tasks.items()}
+        for task in as_completed(futures):
+            k=futures[task]
+            try:
+                value=task.result()
+                if k in ('holdings','real','FF'): cache[k]=[now,value]
+                else: data[k]=value
+                if check and k not in SYMS:
+                    if k=='auctions' and not value: log('auctions OK - no published nominal 10Y/30Y results today (NY)')
+                    elif k in ('holdings','real'): log(k,'OK',value[0], 'change',value[1], 'tonnes' if k=='holdings' else 'percentage points')
+                    else: log(k,'OK',len(value),'items')
+            except Exception as e:
+                log(k,'feed error',reason(e))
+                if k in cache: log(k,'last cached observation',cache[k][1][0] if cache[k][1] else 'none')
+    schedule=cache.get('FF',[0,[]])[1]
+    live=data.get('live',[])
+    data['calendar']=result_rows(schedule,live,now)
+    data.setdefault('fed',[]).extend(corroborated(live,data.get('world',[])+data.get('business',[]),now))
+    if check:
+        for r in schedule:
+            if isinstance(r,dict): log('FF',r['title'],r['date'],'forecast',r.get('forecast'))
+    return data
+def evaluate(state,data,now,check=False,*,snapshot=False):
+    bridge_data=data.get('bridge',{})
+    changes,times={},{}
+    events=[]
+    marks=state.setdefault('marks',{})
+    seen=state.setdefault('seen',{})
+    votes=state.setdefault('votes',{})
+    for k in list(seen):
+        if now-seen[k]>172800: del seen[k]
+    for k in list(votes):
+        if not fresh(votes[k][0],now,3600): del votes[k]
+    def add(key,t,text,link):
+        if weekday(t) and fresh(t,now,900) and key not in seen:
+            events.append((key,t,text,link))
+    for s in SYMS:
+        q=bridge_data.get('quotes',{}).get(s,data.get(s))
+        if not q: continue
+        try:
+            if s=='CL=F' and opt('STRICT_WTI')=='1' and q.get('contract')=='CL=F':
+                if check: log('WTI needs a named contract in strict mode')
+                continue
+            if s=='CL=F' and (not q.get('contract') or q['contract']!=q.get('baseline_contract')):
+                log('WTI benchmark mismatch'); continue
+            p=change(q,now)
+            if p is None:
+                if check: log(s,'outside context window or invalid',q.get('at'),q.get('price'),'prior',q.get('previous'))
+                continue
+            t=stamp(q['at'])
+            changes[s],times[s]=p,t
+            recent=fresh(t,now,180)
+            if check: log(s,clock(t),f'{p:+.4f}%', 'recent' if recent else 'context only',f'age {max(0,int((now-t)/60))} min')
+            if not recent: continue
+            if s not in ('CL=F','^VIX') or not weekday(t): continue
+            day=str(DT.fromtimestamp(t,NY).date())
+            marker=[day,q.get('contract',s),edge(s,p)]
+            if marker!=marks.get(s) and marker[2]:
+                key=f'{s}:{t}:{marker[2]}'
+                label='continuous proxy' if s=='CL=F' and q.get('contract')=='CL=F' else q.get('contract',s)
+                add(key,t,f'{s} {p:+.3f}% vs previous close ({label})',
+                    'https://finance.yahoo.com/quote/'+quote(s,safe='')+'/')
+            marks[s]=marker
+        except Exception as e: log(s,'invalid quote',type(e).__name__)
+    for group,rows in [('release',bridge_data.get('releases',[])+data.get('calendar',[])),
+                       ('auction',bridge_data.get('auctions',[])+data.get('auctions',[])),
+                       ('news',bridge_data.get('news',[])+data.get('fed',[]))]:
+        local=set()
+        for r in rows:
+            try:
+                t=stamp(r['at'])
+                if not weekday(t) or not fresh(t,now,3600): continue
+                if group=='release':
+                    if not release_rule(r['name']) or r.get('actual') in ('',None): continue
+                    key='data:'+r['name'].lower().strip()+':'+str(DT.fromtimestamp(t,NY).date())
+                    text=f'{r["name"]} {r["actual"]} vs {r.get("forecast") or "n/a"} forecast'
+                    score=surprise(r)
+                    url=r['source']
+                elif group=='auction':
+                    if r['term'] not in (10,30): continue
+                    key='auction:'+r['cusip']+':'+str(DT.fromtimestamp(t,NY).date())
+                    wi=bridge_data.get('wi',{}).get(r['cusip'])
+                    tail=None
+                    if wi and r.get('high_pct') is not None and 0<t-stamp(wi['at'])<=60:
+                        tail=(D(str(r['high_pct']))-D(str(wi['yield_pct'])))*100
+                    score=auction_score(tail)
+                    text=f'{r["term"]}Y auction • high {r.get("high_pct","?")}% • BTC {r.get("btc","?")} • '
+                    text+=f'tail {tail:+f} bp' if tail is not None else 'tail unavailable'
+                    url=r['source']
+                else:
+                    if not news_ok(r): continue
+                    key='news:'+str(r['id'])
+                    text=r['headline'][:210]
+                    url='\n'.join(r['sources'][:2])
+                    score=None
+                if key in local or not url.startswith('https://'): continue
+                local.add(key)
+                if score is not None: votes[key]=[t,score]
+                add(key,t,text,url)
+            except Exception as e: log(group,'invalid record',type(e).__name__)
+    def cached(k):
+        try:
+            date,delta=state['cache'][k][1][:2]
+            if 0<=(DT.fromtimestamp(now,NY).date()-DT.fromisoformat(date).date()).days<=5:
+                return sign(D(delta))
+        except (KeyError,ValueError,IndexError): pass
+    def direction(s,mult=1): return mult*sign(changes[s]) if s in changes else None
+    # Design defaults: concurrent releases each vote once, with 60-minute expiry.
+    # A tie gives 0. Slower DFII10 and equities are context, not extra votes.
+    fedvotes=[v[1] for v in votes.values()]
+    cb=0
+    cb_report=False
+    try:
+        bank=bridge_data.get('central_banks')
+        if bank and fresh(stamp(bank['at']),now,100*86400):
+            tonnes=D(str(bank['net_tonnes']))
+            if tonnes.is_finite():
+                cb=sign(tonnes)
+                cb_report=True
+    except Exception: log('invalid reserve input')
+    oil_synced=('CL=F' in changes and '^TNX' in changes
+                and abs(times['CL=F']-times['^TNX'])<=24*3600)
+    override=(oil(changes['CL=F'],changes['^TNX']) or 0) if oil_synced else 0
+    # An empty event window contributes 0 without redistributing its weight.
+    factors=[direction('^TNX',-1),direction('DX-Y.NYB',-1),sign(sum(fedvotes)),
+             direction('^VIX'),override,cached('holdings'),cb]
+    labels=['Rates','DXY','Fed','Risk','Oil','GLD','CB']
+    line=' '.join(k+{None:'?',0:'0',-1:'−',1:'+'}[v] for k,v in zip(labels,factors))
+    summary=verdict(factors)+'\n'+line
+    older=[s for s in ('^TNX','DX-Y.NYB','^VIX','CL=F') if s in times and not fresh(times[s],now,180)]
+    if older: summary+='\nDelayed context: '+', '.join(s+' '+clock(times[s]) for s in older)
+    if override==1: summary+='\nOil STRONGLY BULLISH (+1)'
+    if override==-1: summary+='\nOil BEARISH (−1)'
+    if snapshot:
+        defaults=[]
+        if not fedvotes: defaults.append('Fed')
+        if not oil_synced: defaults.append('Oil')
+        if not cb_report: defaults.append('CB')
+        holdings_date=state['cache']['holdings'][1][0] if factors[5] is not None else None
+        return events,scorecard(factors,now,defaults,{s:times[s] for s in older},holdings_date)
+    if check:
+        log(summary)
+        missing=[k for k,v in zip(labels,factors) if v is None]
+        if missing: log('Missing votes:',', '.join(missing))
+        if not cb_report: log('CB neutral (0) - no current reserve input')
+        if not fedvotes: log('Fed neutral (0) - no scored release or auction in past 60 minutes')
+        if not oil_synced: log('Oil neutral (0) - WTI or TNX unavailable or timestamps over 24 hours apart')
+        log('Daily context', {k:v[1] for k,v in state.get('cache',{}).items() if k!='FF'})
+        log('Optional local inputs',list(bridge_data))
+        log('FF calendar only unless actuals are published or RSS has an explicit matching print.')
+    return events,summary
+
+def scorecard(f,now,defaults,delayed,holdings_date):
+    a,b,c,total=weighted(f)
+    result=verdict(f)
+    mixed=result.startswith('MIXED')
+    if mixed and total is not None:
+        result+=f'\nWeighted sum {float(total):+.3f} (overridden)'
+    names=['Rates','DXY','Fed','VIX','Oil','GLD','CB']
+    scores=[name+' '+{1:'+1',-1:'-1',0:'0',None:'?'}[v] for name,v in zip(names,f)]
+    lines=[result,clock(now),'  |  '.join(scores[:3]),'  |  '.join(scores[3:5]),'  |  '.join(scores[5:])]
+    if mixed:
+        why='Rates and dollar signals conflict with the risk and oil group. Neither side has clear confirmation.'
+    else:
+        drivers=[('Lower yields','Higher yields'),('A weaker dollar','A stronger dollar'),
+                 ('Fed and data signals','Fed and data signals'),('Higher volatility','Lower volatility'),
+                 ('Oil rising as yields fall','Oil and yields rising together'),
+                 ('GLD inflows','GLD outflows'),('Central bank buying','Central bank selling')]
+        parts=[]
+        for vote,phrase in ((1,'may support gold'),(-1,'may weigh on gold')):
+            hits=[pair[0 if vote==1 else 1] for pair,v in zip(drivers,f) if v==vote]
+            if hits: parts.append(hits[0]+' '+phrase+'.')
+        why=' '.join(parts) or ('Available signals are neutral.' if any(v==0 for v in f) else 'No usable signals.')
+        if total is None: why+=' Missing data prevents a full score.'
+    lines.append(why)
+    if defaults: lines.append('Neutral defaults: '+', '.join(defaults))
+    if delayed: lines.append('Delayed: '+', '.join(s+' '+clock(t) for s,t in delayed.items()))
+    if holdings_date: lines.append('GLD holdings as of '+holdings_date)
+    return '\n'.join(lines)
+
+def test_snapshot():
+    # Re-read all feeds. Changes to alert marks and pending messages stay in memory.
+    state=json.loads(STATE.read_text(encoding='utf8')) if STATE.exists() else {}
+    data=readfeeds(state,time.time(),True)
+    _,message=evaluate(state,data,time.time(),snapshot=True)
+    print(message,flush=True)
+    push(message,test=True)
+    print('ntfy confirmed priority 5 (max). Check the locked phone for delivery and sound.')
+
+def push(message,*,test=False):
+    title='SONAR TEST | Gold fundamentals' if test else 'SONAR BREAKING | Gold fundamentals'
+    headers={'Title':title,'Priority':'max',
+             'Content-Type':'text/plain; charset=utf-8','User-Agent':'SONAR/2.2'}
+    if opt('NTFY_TOKEN'): headers['Authorization']='Bearer '+opt('NTFY_TOKEN')
+    req=Request('https://ntfy.sh/'+topic(),data=message.encode('utf-8'),headers=headers,method='POST')
+    with build_opener(NoRedirect).open(req,timeout=15) as response:
+        reply=json.loads(response.read(65536))
+    if not reply.get('id'): raise FeedError('ntfy did not return a message ID')
+    if reply.get('priority')!=5:
+        # An accepted live message should not be repeatedly delivered.
+        warning='ntfy accepted the message but did not confirm maximum priority'
+        if test: raise FeedError(warning)
+        log(warning)
+
+def cycle(check=False):
+    state=json.loads(STATE.read_text(encoding='utf8')) if STATE.exists() else {}
+    now=time.time()
+    if not check and not weekday(now):
+        log('Weekend IST. No scan or notification.')
+        return
+    data=readfeeds(state,now,check)
+    now=time.time()
+    events,summary=evaluate(state,data,now,check,snapshot=not check)
+    if check:
+        log(len(events),'potential events. No push.'); return
+    if not weekday(now): return
+    failed=not any(k in data for k in (*SYMS,'fed','auctions','live','world','business'))
+    pending=state.setdefault('pending',{})
+    for key,t,text,url in events:
+        pending.setdefault(key,[t,text,url,summary])
+    for key in list(pending):
+        if not fresh(pending[key][0],now,900):
+            log('Expired unsent alert',key); del pending[key]
+        elif '  |  ' not in pending[key][3]:
+            # A pre-upgrade queue entry only has a compact legacy summary.
+            pending[key][3]='Updated snapshot\n'+summary
+    save(STATE,state)
+    if not pending and not failed: log('Scan complete. No new qualifying events.')
+    while pending and weekday(time.time()):
+        card=next(iter(pending.values()))[3]
+        keys=[key for key,item in pending.items() if item[3]==card][:3]
+        lines=[clock(pending[k][0])+' • '+pending[k][1][:200] for k in keys]
+        links=list(dict.fromkeys(url for k in keys for url in pending[k][2].splitlines()))
+        msg=card+'\n\n'+'\n'.join(lines)
+        for link in links:
+            if len((msg+'\n'+link).encode('utf8'))<=4000: msg+='\n'+link
+        push(msg)
+        for k in keys:
+            state['seen'][k]=now
+            del pending[k]
+        save(STATE,state)
+        log('ntfy accepted',len(keys),'events')
+    if failed: raise FeedError('All primary scan feeds failed. Check feed errors above.')
+
+def run_once():
+    """One pass only. A nonzero exit lets the scheduler report failed checks."""
+    log('SONAR single scan | weekdays IST')
+    try:
+        cycle()
+    except Exception as exc:
+        log('Single scan failed',reason(exc))
+        return 1
+    return 0
+def tests():
+    assert oil(D('1.5'),1) is None and oil(D('1.50001'),1)==-1
+    assert oil(D('0.0001'),-1)==1 and oil(2,0) is None
+    assert [auction_score(x) for x in (None,-1,0,1.5,1.501)]==[None,1,0,0,-1]
+    assert edge('^VIX',10)==0 and edge('^VIX',10.01)==1 and edge('^VIX',-11)==0
+    assert [edge('CL=F',x) for x in (-2.51,-2.5,2.5,2.51)]==[-1,0,0,1]
+    assert verdict([1]*7)=='BULLISH +1.000'
+    assert verdict([-1]*7)=='BEARISH -1.000'
+    assert verdict([1,0,-1,1,0,-1,0])=='BULLISH +0.050'
+    for s in (1,-1):
+        assert verdict([s]*3+[-s]*2+[None,None]).startswith('MIXED')
+    assert verdict([0]*6+[None]).startswith('INCOMPLETE')
+    at='2026-12-24T18:00:00Z'
+    now=stamp(at)
+    quiet={'cache':{'holdings':[now,['2026-12-24','0']]},'votes':{'expired':[now-3601,1]}}
+    quotes={k:dict(at=at,price=100,previous=100) for k in ('^TNX','DX-Y.NYB','^VIX')}
+    result=evaluate(quiet,quotes,now)[1]
+    assert result.startswith('NEUTRAL +0.000') and all(v in result for v in ('Fed0','Oil0','CB0'))
+    quotes['CL=F']=dict(at=at,price=102,previous=100,contract='CL=F',baseline_contract='CL=F')
+    quotes['^TNX'].update(at='2026-12-23T18:00:00Z',price=101)
+    assert 'Oil BEARISH' in evaluate(quiet,quotes,now)[1]
+    quotes['^TNX']['price']=99
+    assert 'Oil STRONGLY BULLISH' in evaluate(quiet,quotes,now)[1]
+    quotes['^TNX']['at']='2026-12-23T17:59:59Z'
+    result=evaluate(quiet,quotes,now)[1]
+    assert 'Oil0' in result and 'INCOMPLETE' not in result
+    quotes['bridge']={'central_banks':dict(at=at,net_tonnes=10)}
+    quiet['votes']['current']=[now,1]
+    result=evaluate(quiet,quotes,now)[1]
+    assert 'Fed+' in result and 'CB+' in result
+    assert weekday(now) and not weekday(now+2*86400)
+    q=dict(price=111,previous=100,at=at)
+    assert change(q,now+181)==11 and change(q,now+12*3600)==11
+    assert change(q,now+37*3600) is None
+    assert not evaluate({}, {'^VIX':q},now+181)[0]
+    assert 'Delayed context' in evaluate({}, {'^VIX':q},now+181)[1]
+    assert surprise(dict(name='Core CPI',actual='2.1%',forecast='2%'))==-1
+    assert surprise(dict(name='Unemployment Rate',actual='4.2%',forecast='4%'))==1
+    assert surprise(dict(name='Non Farm Payrolls',actual='150K',forecast='0.2M'))==1
+    news=dict(id='1',at=at,kind='war',breaking=True,verified=True,headline='Verified event',
+              sources=['https://a.example/','https://b.example/'])
+    assert news_ok(news) and not news_ok(dict(news,headline='Opinion about war'))
+    assert not news_ok(dict(news,verified=False))
+    state={}
+    data={'^VIX':q,'bridge':{'news':[news],'wi':{'T':dict(at='2026-12-24T17:59:50Z',yield_pct='4.200')},
+          'auctions':[dict(at=at,term=10,cusip='T',high_pct='4.216',btc=2,source='https://example.org/')]}}
+    events,summary=evaluate(state,data,now)
+    assert len(events)==3 and 'Fed−' in summary and '1.600 bp' in events[1][2]
+    state['seen'].update({e[0]:now for e in events})
+    assert not evaluate(state,data,now+60)[0]
+    q['price']=100
+    assert not evaluate(state,data,now+90)[0]
+    q.update(price=112,at='2026-12-24T18:02:00Z')
+    assert len(evaluate(state,data,now+120)[0])==1
+    import tempfile
+    from unittest.mock import patch
+    # Manual snapshot during a quiet weekend must send once, without touching disk.
+    with tempfile.TemporaryDirectory() as folder:
+        tmp=Path(folder)/'state.json'
+        tmp.write_text(json.dumps({'cache':{'holdings':[now,['2026-12-24','0']]}}),encoding='utf8')
+        before=tmp.read_bytes()
+        flat={k:dict(at='2026-12-26T10:00:00Z',price=100,previous=100) for k in ('^TNX','DX-Y.NYB','^VIX')}
+        with patch.dict(os.environ,{'NTFY_TOPIC':'sonar-gold-test'}), patch(__name__+'.STATE',tmp), \
+             patch(__name__+'.readfeeds',return_value=flat), patch(__name__+'.build_opener') as opener, \
+             patch('builtins.print'), patch.object(time,'time',return_value=stamp('2026-12-26T10:00:00Z')):
+            send=opener.return_value.open
+            send.return_value.__enter__.return_value.read.return_value=b'{"id":"simulated","priority":5}'
+            test_snapshot()
+            request=send.call_args.args[0]
+            body=request.data.decode('utf8')
+            assert send.call_count==1 and request.get_header('Priority')=='max'
+            assert request.full_url=='https://ntfy.sh/sonar-gold-test' and tmp.read_bytes()==before
+            assert 'NEUTRAL +0.000' in body and all(k+' 0' in body for k in ('Rates','DXY','Fed','VIX','Oil','GLD','CB'))
+    assert 'overridden' in scorecard([1,1,1,-1,-1,1,1],now,[],{},None)
+    assert 'Missing data' in scorecard([None,0,0,0,0,0,0],now,[],{},None)
+    with tempfile.TemporaryDirectory() as folder:
+        target=Path(folder)/'state.json'
+        with patch.dict(globals(),{'STATE':target,'readfeeds':lambda *args:{'^VIX':q}}), patch.object(time,'time',return_value=now+120):
+            with patch(__name__+'.push',side_effect=ConnectionError):
+                try: cycle()
+                except ConnectionError: pass
+            backlog=json.loads(target.read_text(encoding='utf8'))['pending']
+            assert len(backlog)==1
+            saved_card=next(iter(backlog.values()))[3]
+            q['price']=100
+            with patch(__name__+'.push') as send, patch(__name__+'.log'):
+                cycle()
+                cycle()
+                assert send.call_count==1 and '^VIX' in send.call_args.args[0]
+                assert send.call_args.args[0].startswith(saved_card) and 'VIX +1' in saved_card
+            assert not json.loads(target.read_text(encoding='utf8'))['pending']
+    sample=[dict(country='USD',title='Core PCE Price Index m/m',date=at,forecast='0.3%')]
+    assert not result_rows(sample,[],now)
+    line=('US core PCE +0.2% vs +0.3% expected',now,'https://investinglive.com/news/test')
+    assert surprise(result_rows(sample,[line],now)[0])==1
+    assert not result_rows(sample,[('US core PCE preview +0.2% vs +0.3% expected',now,line[2])],now)
+    with patch(__name__+'.fetch',return_value=json.dumps(sample)):
+        assert ff()==sample
+    with patch(__name__+'.fetch',side_effect=[ValueError(),'<weeklyevents><event><country>USD</country><date>12-24-2026</date><time>8:30am</time><title>CPI m/m</title></event></weeklyevents>']):
+        assert stamp(ff()[0]['date'])==stamp('2026-12-24T13:30:00Z')
+    assert not corroborated([line],[],now)
+    with tempfile.TemporaryDirectory() as folder:
+        target=Path(folder)/'state.json'
+        save(target,{'cache':{'holdings':[now,['2026-12-24','1']]}})
+        simulated={k:dict(price=99,previous=100,at=at) for k in ('^TNX','DX-Y.NYB')}
+        simulated['^VIX']=dict(price=112,previous=100,at=at)
+        with patch.dict(os.environ,{'NTFY_TOPIC':'sonar-gold-test'}), patch(__name__+'.STATE',target), \
+             patch(__name__+'.readfeeds',return_value=simulated), patch(__name__+'.build_opener') as opener, \
+             patch(__name__+'.log'), patch.object(time,'time',return_value=now):
+            post=opener.return_value.open
+            post.return_value.__enter__.return_value.read.return_value=b'{"id":"simulated","priority":5}'
+            cycle()
+            cycle()
+            req=post.call_args.args[0]
+            message=req.data.decode('utf8')
+            assert post.call_count==1 and req.get_header('Priority')=='max'
+            assert 'BREAKING' in req.get_header('Title') and 'TEST' not in req.get_header('Title')
+            assert message.startswith('BULLISH +0.583') and 'Lower yields may support gold.' in message
+            assert all(v in message for v in ('Rates +1','DXY +1','Fed 0','VIX +1','Oil 0','GLD +1','CB 0','^VIX','https://'))
+    from zipfile import ZipFile
+    buf=io.BytesIO()
+    with ZipFile(buf,'w') as archive:
+        archive.writestr('xl/sharedStrings.xml','<sst><si><t>Total Net Asset Value Tonnes in the Trust</t></si></sst>')
+        archive.writestr('xl/worksheets/sheet1.xml','''<worksheet><sheetData>
+        <row><c r="A1" t="inlineStr"><is><t>Date</t></is></c><c r="D1" t="s"><v>0</v></c></row>
+        <row><c r="A2"><v>45001</v></c><c r="D2"><v>1001.2</v></c></row>
+        <row><c r="A3"><v>45000</v></c><c r="D3"><v>1000.1</v></c></row>
+        </sheetData></worksheet>''')
+    assert parse_holdings(buf.getvalue())==['2023-03-16','1.1']
+    assert parse_holdings(b'Date,Gold tonnes\n2026-12-01,"1,001.2"\n2026-12-02,999.1\n')[1]=='-2.1'
+    assert fred_csv('observation_date,DFII10\n2026-12-01,1.2\n2026-12-02,.\n2026-12-03,1.4')[1]=='0.2'
+    xml='<feed>'+''.join(f'<properties><NEW_DATE>2026-12-0{i}</NEW_DATE><TC_10YEAR>{i}.1</TC_10YEAR></properties>' for i in (1,2))+'</feed>'
+    with patch(__name__+'.fetch',side_effect=[TimeoutError(),xml]), patch(__name__+'.log'):
+        assert daily(FRED)[:2]==['2026-12-02','1.0']
+    day=DT(2026,12,24).date()
+    row=dict(CompetitiveAuctionCloseDate=str(day)+'T00:00:00',CompetitiveAuctionCloseTime='01:00 PM',
+             Cusip='TEST10',SecurityType='Note',OriginalSecurityTerm='10-Year',HighYield='4.2',BidToCoverRatio='2.3')
+    assert parse_auctions('[]',day)==[]
+    assert parse_auctions(json.dumps([dict(row,InflationProtected='Yes')]),day)==[]
+    assert parse_auctions(json.dumps({'data':[row]}),day)[0]['at']=='2026-12-24T13:00:00-05:00'
+    table='<table><tr>'+''.join('<th>'+k+'</th>' for k in row)+'</tr><tr>'+''.join('<td>'+v+'</td>' for v in row.values())+'</tr></table>'
+    with patch(__name__+'.fetch',side_effect=['not json',table]):
+        assert auctions(now)[0]['btc']=='2.3'
+    with patch(__name__+'.cycle') as scan, patch(__name__+'.log'), patch.object(time,'sleep') as sleep:
+        assert run_once()==0
+        scan.assert_called_once_with()
+        sleep.assert_not_called()
+        scan.side_effect=ConnectionError
+        assert run_once()==1 and scan.call_count==2
+    print('Offline checks passed. No network calls.')
+def main():
+    if hasattr(sys.stdout,'reconfigure'): sys.stdout.reconfigure(errors='replace')
+    parser=argparse.ArgumentParser(description='SONAR • weekday IST macro alerts')
+    group=parser.add_mutually_exclusive_group()
+    for arg in ['setup','test','check','self-test']: group.add_argument('--'+arg,action='store_true')
+    group.add_argument('--once',action='store_true',help='Run one weekday IST scan, send qualifying alerts and exit')
+    parser.add_argument('--topic',help='Override ntfy topic for this run only')
+    args=parser.parse_args()
+    if args.topic: os.environ['NTFY_TOPIC']=args.topic
+    if args.self_test: return tests()
+    if args.setup:
+        if not opt('NTFY_TOPIC'):
+            C['NTFY_TOPIC']='sonar-'+secrets.token_hex(20)
+            save(CFG,C)
+        print('Subscribe in ntfy on ntfy.sh. Keep this topic secret:',topic())
+        return
+    try: import yfinance
+    except ImportError: raise SystemExit('Install with python -m pip install yfinance tzdata')
+    if args.check: return cycle(True)
+    topic()
+    if args.test:
+        try: return test_snapshot()
+        except Exception as e: raise SystemExit('Test failed: '+reason(e)) from None
+    if args.once: raise SystemExit(run_once())
+    log('SONAR running • weekdays IST • 60 s • Ctrl+C to stop')
+    log('No API keys. Best-effort feeds. Check --check for coverage.')
+    while True:
+        start=time.monotonic()
+        try: cycle()
+        except Exception as e:
+            log('Cycle error',type(e).__name__,getattr(e,'code',''))
+        time.sleep(max(1,60-(time.monotonic()-start)))
+if __name__=='__main__':
+    try: main()
+    except KeyboardInterrupt: pass
