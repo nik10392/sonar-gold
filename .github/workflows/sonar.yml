@@ -7,9 +7,12 @@ run-name: SONAR Gold · ${{ github.event_name }} · ${{ inputs.mode || 'batch' }
     branches: [main]
     paths: ['.github/workflows/sonar.yml', 'sonar.py']
   schedule:
-    # Offset two minutes from the busy top of the hour. Monday-Friday in India.
-    - cron: "2,7,12,17,22,27,32,37,42,47,52,57 * * * 1-5"
-      timezone: "Asia/Kolkata"
+    # UTC launch windows cover Monday 00:00 through Friday 23:59 IST.
+    # The job aligns scans to :02, :07, ... IST and serializes batches.
+    - cron: '*/5 0-17 * * 1-5'
+    - cron: '0-29/5 18 * * 1-5'
+    - cron: '30-59/5 18 * * 0-4'
+    - cron: '*/5 19-23 * * 0-4'
   workflow_dispatch:
     inputs:
       mode:
@@ -76,7 +79,7 @@ jobs:
               failed=0
               for i in {1..12}; do
                 now=$(date +%s)
-                target=$(( (now + 179) / 300 * 300 + 120 ))
+                target=$(( (now + 180) / 300 * 300 + 120 ))
                 if [[ $(date -d "@$target" +%u) -gt 5 ]]; then break; fi
                 sleep "$((target - now))"
                 echo "Scan $i/12 | $GITHUB_EVENT_NAME | $(date '+%F %T %Z')"
