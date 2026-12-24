@@ -710,32 +710,58 @@ def evaluate(state,data,now,check=False,*,snapshot=False):
     return events,summary
 
 def scorecard(f,now,defaults,delayed,holdings_date):
-    a,b,c,total=weighted(f)
+    total=weighted(f)[3]
     result=verdict(f)
     mixed=result.startswith('MIXED')
-    if mixed and total is not None:
-        result+=f'\nWeighted sum {float(total):+.3f} (overridden)'
-    names=['Rates','DXY','Fed','VIX','Oil','GLD','CB']
-    scores=[name+' '+{1:'+1',-1:'-1',0:'0',None:'?'}[v] for name,v in zip(names,f)]
-    lines=[result,clock(now),'  |  '.join(scores[:3]),'  |  '.join(scores[3:5]),'  |  '.join(scores[5:])]
+    signals={1:'🟢 Bullish',-1:'🔴 Bearish',0:'⚪ Neutral',None:'— Missing'}
     if mixed:
-        why='Rates and dollar signals conflict with the risk and oil group. Neither side has clear confirmation.'
+        heading='🟠 MIXED / CHOPPY'
+        why='Rates and risk conflict. Wait for confirmation.'
+    elif total is None:
+        heading='⚠️ INCOMPLETE'
+        why='Missing data prevents a full score.'
     else:
+        heading=signals[sign(total)].split()[0]+' '+result
         drivers=[('Lower yields','Higher yields'),('A weaker dollar','A stronger dollar'),
                  ('Fed and data signals','Fed and data signals'),('Higher volatility','Lower volatility'),
-                 ('Oil rising as yields fall','Oil and yields rising together'),
+                 ('Rising oil and falling yields','Rising oil and yields'),
                  ('GLD inflows','GLD outflows'),('Central bank buying','Central bank selling')]
-        parts=[]
-        for vote,phrase in ((1,'may support gold'),(-1,'may weigh on gold')):
-            hits=[pair[0 if vote==1 else 1] for pair,v in zip(drivers,f) if v==vote]
-            if hits: parts.append(hits[0]+' '+phrase+'.')
-        why=' '.join(parts) or ('Available signals are neutral.' if any(v==0 for v in f) else 'No usable signals.')
-        if total is None: why+=' Missing data prevents a full score.'
-    lines.append(why)
-    if defaults: lines.append('Neutral defaults: '+', '.join(defaults))
-    if delayed: lines.append('Delayed: '+', '.join(s+' '+clock(t) for s,t in delayed.items()))
-    if holdings_date: lines.append('GLD holdings as of '+holdings_date)
+        why='No net pressure on gold.'
+        if total:
+            driver=next(pair[0 if total>0 else 1] for pair,v in zip(drivers,f) if v==sign(total))
+            why=driver+(' may support gold.' if total>0 else ' may weigh on gold.')
+    # Magnitude of the signed weighted sum, never a probability.
+    strength='Strength unavailable'
+    if total is not None:
+        n=int(abs(float(total))*10+0.5)
+        strength='█'*n+'░'*(10-n)+f'  {abs(float(total)):.0%}'
+        if mixed: strength+=f' · {float(total):+.3f} (overridden)'
+    lines=[f'**{heading}**  ',strength,'','**Trading Takeaway** — '+why,'',clock(now),'',
+           '| Factor | Gold | Score |','|---|---|---:|']
+    for name,v in zip(('US 10Y','DXY','Fed/data','VIX','Oil','GLD','Central banks'),f):
+        score={1:'+1',-1:'-1',0:'0',None:'?'}[v]
+        lines.append(f'| {name} | {signals[v]} | {score} |')
+    if defaults: lines.extend(['','Neutral defaults: '+', '.join(defaults)])
+    if holdings_date: lines.extend(['','GLD as of '+holdings_date])
+    if delayed:
+        labels={'^TNX':'10Y','DX-Y.NYB':'DXY','^VIX':'VIX','CL=F':'WTI'}
+        today=DT.fromtimestamp(now,IST).date()
+        stamps={}
+        for symbol,t in delayed.items():
+            dt=DT.fromtimestamp(t,IST)
+            label=dt.strftime('%H:%M' if dt.date()==today else '%d %b %H:%M')
+            stamps.setdefault(label,[]).append(labels.get(symbol,symbol))
+        lines.extend(['','Delayed: '+' · '.join('/'.join(names)+' '+t for t,names in stamps.items())+' IST'])
     return '\n'.join(lines)
+
+def breaking_card(card,lines,links):
+    body,sep,tail=card.partition('\n\nDelayed: ')
+    footer=sep+tail
+    msg=body+'\n\n'+'  \n'.join(lines)
+    for link in links:
+        if len((msg+'\n\n'+link+footer).encode('utf8'))<=4000:
+            msg+='\n\n'+link
+    return msg+footer
 
 def test_snapshot():
     # Re-read all feeds. Changes to alert marks and pending messages stay in memory.
@@ -748,7 +774,7 @@ def test_snapshot():
 
 def push(message,*,test=False):
     title='SONAR TEST | Gold fundamentals' if test else 'SONAR BREAKING | Gold fundamentals'
-    headers={'Title':title,'Priority':'max',
+    headers={'Title':title,'Priority':'max','Markdown':'yes',
              'Content-Type':'text/plain; charset=utf-8','User-Agent':'SONAR/2.2'}
     if opt('NTFY_TOKEN'): headers['Authorization']='Bearer '+opt('NTFY_TOKEN')
     req=Request('https://ntfy.sh/'+topic(),data=message.encode('utf-8'),headers=headers,method='POST')
@@ -780,9 +806,9 @@ def cycle(check=False):
     for key in list(pending):
         if not fresh(pending[key][0],now,900):
             log('Expired unsent alert',key); del pending[key]
-        elif '  |  ' not in pending[key][3]:
+        elif '| Factor | Gold | Score |' not in pending[key][3]:
             # A pre-upgrade queue entry only has a compact legacy summary.
-            pending[key][3]='Updated snapshot\n'+summary
+            pending[key][3]='Updated snapshot\n\n'+summary
     save(STATE,state)
     if not pending and not failed: log('Scan complete. No new qualifying events.')
     while pending and weekday(time.time()):
@@ -790,9 +816,7 @@ def cycle(check=False):
         keys=[key for key,item in pending.items() if item[3]==card][:3]
         lines=[clock(pending[k][0])+' • '+pending[k][1][:200] for k in keys]
         links=list(dict.fromkeys(url for k in keys for url in pending[k][2].splitlines()))
-        msg=card+'\n\n'+'\n'.join(lines)
-        for link in links:
-            if len((msg+'\n'+link).encode('utf8'))<=4000: msg+='\n'+link
+        msg=breaking_card(card,lines,links)
         push(msg)
         for k in keys:
             state['seen'][k]=now
@@ -882,7 +906,15 @@ def tests():
             body=request.data.decode('utf8')
             assert send.call_count==1 and request.get_header('Priority')=='max'
             assert request.full_url=='https://ntfy.sh/sonar-gold-test' and tmp.read_bytes()==before
-            assert 'NEUTRAL +0.000' in body and all(k+' 0' in body for k in ('Rates','DXY','Fed','VIX','Oil','GLD','CB'))
+            assert request.get_header('Markdown')=='yes'
+            assert 'NEUTRAL +0.000' in body and body.count('| ⚪ Neutral | 0 |')==7
+            assert '░'*10 in body and body.count('Trading Takeaway')==1
+    bearish=scorecard([-1]*7,now,[],{'^TNX':now-600,'CL=F':now-600},None)
+    assert '🔴 BEARISH -1.000' in bearish and '█'*10 in bearish
+    assert bearish.count('| 🔴 Bearish | -1 |')==7
+    sample_msg=breaking_card(bearish,['Event'],['https://example.org','https://example.org/'+'a'*4000])
+    assert sample_msg.splitlines()[-1].startswith('Delayed: 10Y/WTI ')
+    assert 'https://example.org' in sample_msg and len(sample_msg.encode())<=4000
     assert 'overridden' in scorecard([1,1,1,-1,-1,1,1],now,[],{},None)
     assert 'Missing data' in scorecard([None,0,0,0,0,0,0],now,[],{},None)
     with tempfile.TemporaryDirectory() as folder:
@@ -899,7 +931,7 @@ def tests():
                 cycle()
                 cycle()
                 assert send.call_count==1 and '^VIX' in send.call_args.args[0]
-                assert send.call_args.args[0].startswith(saved_card) and 'VIX +1' in saved_card
+                assert send.call_args.args[0].startswith(saved_card) and '| VIX | 🟢 Bullish | +1 |' in saved_card
             assert not json.loads(target.read_text(encoding='utf8'))['pending']
     sample=[dict(country='USD',title='Core PCE Price Index m/m',date=at,forecast='0.3%')]
     assert not result_rows(sample,[],now)
@@ -927,8 +959,11 @@ def tests():
             message=req.data.decode('utf8')
             assert post.call_count==1 and req.get_header('Priority')=='max'
             assert 'BREAKING' in req.get_header('Title') and 'TEST' not in req.get_header('Title')
-            assert message.startswith('BULLISH +0.583') and 'Lower yields may support gold.' in message
-            assert all(v in message for v in ('Rates +1','DXY +1','Fed 0','VIX +1','Oil 0','GLD +1','CB 0','^VIX','https://'))
+            assert req.get_header('Markdown')=='yes' and '██████░░░░' in message
+            assert message.startswith('**🟢 BULLISH +0.583') and 'Lower yields may support gold.' in message
+            assert all('| '+name+' | 🟢 Bullish | +1 |' in message for name in ('US 10Y','DXY','VIX','GLD'))
+            assert all('| '+name+' | ⚪ Neutral | 0 |' in message for name in ('Fed/data','Oil','Central banks'))
+            assert '^VIX' in message and 'https://' in message and message.count('Trading Takeaway')==1
     from zipfile import ZipFile
     buf=io.BytesIO()
     with ZipFile(buf,'w') as archive:
