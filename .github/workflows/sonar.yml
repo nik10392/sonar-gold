@@ -1,7 +1,11 @@
 name: SONAR Gold
-run-name: SONAR Gold · ${{ github.event_name }} · ${{ inputs.mode || 'once' }}
+run-name: SONAR Gold · ${{ github.event_name }} · ${{ inputs.mode || 'batch' }}
 
 "on":
+  # Start on deployment as well as on the clock. No manual dispatch required.
+  push:
+    branches: [main]
+    paths: ['.github/workflows/sonar.yml', 'sonar.py']
   schedule:
     # Offset two minutes from the busy top of the hour. Monday-Friday in India.
     - cron: "2,7,12,17,22,27,32,37,42,47,52,57 * * * 1-5"
@@ -19,14 +23,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: sonar-gold
+  # Only one writer may update the alert history. Read-only tests can run independently.
+  group: sonar-gold-${{ inputs.mode == 'test' && 'test' || inputs.mode == 'check' && 'check' || 'monitor' }}
   cancel-in-progress: false
 
 jobs:
   scan:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 65
     env:
       PYTHONUNBUFFERED: "1"
       TZ: Asia/Kolkata
@@ -62,7 +67,28 @@ jobs:
             exit 1
           fi
           case "$MODE" in
-            once)  python sonar.py --once ;;
+            once)
+              if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+                python sonar.py --once
+                exit 0
+              fi
+              # Align to :02, :07, ... IST. Never replay a missed slot or overlap scans.
+              failed=0
+              for i in {1..12}; do
+                now=$(date +%s)
+                target=$(( (now + 179) / 300 * 300 + 120 ))
+                if [[ $(date -d "@$target" +%u) -gt 5 ]]; then break; fi
+                sleep "$((target - now))"
+                echo "Scan $i/12 | $GITHUB_EVENT_NAME | $(date '+%F %T %Z')"
+                if timeout -k 10s 210s python sonar.py --once; then
+                  echo "Scan $i completed at $(date '+%T %Z')"
+                else
+                  echo "::error::Scan $i failed. Continuing at the next slot."
+                  failed=1
+                fi
+              done
+              exit "$failed"
+              ;;
             test)  python sonar.py --test ;;
             check) python sonar.py --check ;;
             *) exit 2 ;;
