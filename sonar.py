@@ -50,11 +50,11 @@ Quote context up to 36 hours, or 96 hours across a weekend. Older than
 180 s is labelled context, never an independent price trigger. TNX/WTI must
 be within 24 hours of each other for the oil override. An already exceeded threshold
 on startup counts once. Print/news/auction catch-up and retry horizon 15 min.
-Weekday ntfy briefings are due at 14:30, 18:00 and 22:45 IST, with independent
+Weekday ChatGPT briefings are due at 14:30, 18:00 and 22:45 IST, with independent
 post_asia, pre_ny and post_ny state keys and 90-minute catch-up windows.
 Post-Asia compares the prior weekday's actual Post-NY wrap; the evening
 briefings retain their original comparison sequence. No new breaking triggers.
-Scheduled briefings send even without breaking events.
+Cloud snapshots stay silent. ChatGPT alone publishes scheduled reports.
 Use --check after changing integrations. GitHub scheduling is best effort.
 
 OPTIONAL LOCAL DATA. Only use known, verified values. Replace historical
@@ -328,7 +328,7 @@ def local_values():
     path=ROOT/'inputs.json'
     if not path.exists(): return {}
     raw=json.loads(path.read_text(encoding='utf-8-sig'))
-    return {k:raw[k] for k in ('wi','central_banks') if k in raw}
+    return {k:raw[k] for k in ('wi','central_banks','v2') if k in raw}
 def auction_rows(text):
     from html.parser import HTMLParser
     class Table(HTMLParser):
@@ -553,13 +553,119 @@ def news_ok(r):
     if re.search(r'\b(opinion|analysis|forecast|predicts?|prediction|preview|rumou?r|could|may|might|editorial|outlook)\b',r['headline'],re.I): return False
     hosts={urlsplit(x).hostname.removeprefix('www.') for x in r['sources'] if x.startswith('https://') and urlsplit(x).hostname}
     return len(hosts)>=2 or (len(hosts)==1 and r.get('primary') is True)
+# SONAR V2: scheduled analysis is a silent audit. ChatGPT owns publication.
+V2_WEIGHTS = {
+    'easing': (25,20,25,5,5,10,10), 'hawkish': (25,20,30,10,5,5,5),
+    'shock': (20,15,10,5,30,15,5), 'crisis': (15,25,10,10,10,25,5)
+}
+V2_AGES = {'gc':60, 'spot':60, 'usd':120, 'two':120, 'ten':120, 'tips':300, 'policy':300}
+V2_WINDOWS = {'CPI':(15,15), 'NFP':(15,15), 'PCE':(15,10), 'ISM':(5,10), 'auction':(5,5)}
+
+def v2_decision(inputs, now):
+    """Verified inputs only. Seven signed factors: real, USD, policy, supply,
+    geo/oil, liquidity, structural. An absent institutional feed is never flat."""
+    regime=inputs.get('regime','unknown')
+    gaps=[]
+    for name,limit in V2_AGES.items():
+        q=inputs.get(name) or {}
+        try:
+            if (not q.get('source') or not q.get('intraday') or
+                not D(str(q.get('value'))).is_finite() or
+                not fresh(quote_time(q['at']),now,limit)):
+                gaps.append(name)
+        except (ArithmeticError,ValueError,KeyError,TypeError,OverflowError):
+            gaps.append(name)
+    for name in ('open','same_contract','liquid','calendar_verified','news_verified'):
+        if inputs.get(name) is not True: gaps.append(name)
+    if regime=='crisis' or inputs.get('hard_veto'): gaps.append('risk veto')
+    result=dict(regime=regime, gaps=gaps, decision='STAND ASIDE', score=None, conflict=None)
+    if gaps: return result
+    for event in inputs.get('events',[]):
+        minutes=(event['at']-now)/60
+        lead,lag=V2_WINDOWS.get(event['kind'],(30,15))
+        if event['kind']=='FOMC':
+            if minutes<=30 and (not event.get('end') or now<=event['end']+900):
+                gaps.append('FOMC'); return result
+        elif -lag<=minutes<=lead:
+            gaps.append(event['kind']); return result
+        if 0<minutes<=30 or event.get('unresolved'):
+            inputs={**inputs,'wait':True}
+    result['decision']='WAIT FOR CONFIRMATION'
+    factors=inputs.get('factors') or []
+    if (regime not in V2_WEIGHTS or len(factors)!=7 or
+        any(type(x) not in (float,int) or x not in (-1,-.5,0,.5,1) for x in factors)):
+        gaps.append('regime or factors'); return result
+    parts=[w*x for w,x in zip(V2_WEIGHTS[regime],factors)]
+    score=sum(parts)
+    gross=sum(map(abs,parts))
+    conflict=(gross-abs(score))/gross if gross else 0
+    result.update(score=score,conflict=conflict,lower_conviction=conflict>=.25)
+    if conflict>=.70: result['decision']='STAND ASIDE'
+    elif conflict<.50 and not inputs.get('wait'):
+        label='BULLISH' if score>0 else 'BEARISH'
+        result['decision']='NEUTRAL' if abs(score)<35 else ('STRONG ' if abs(score)>=65 else '')+label
+    return result
+
+def v2_audit(state,data,now,window):
+    key=window[0]
+    history=state.setdefault('v2',{})
+    old=history.get(key,{})
+    # Local input is optional. Public proxies cannot certify intraday TIPS.
+    inputs=dict((data.get('bridge') or {}).get('v2') or {})
+    if inputs.get('slot')!=key or not fresh(quote_time(inputs.get('cutoff',0)),now,60):
+        inputs={}
+    for symbol,name in [('DX-Y.NYB','usd'),('^TNX','ten')]:
+        q=data.get(symbol) or {}
+        if name not in inputs and positive(q.get('price')):
+            inputs[name]=dict(at=q.get('at'),value=q['price'],source=symbol,intraday=q.get('source')=='minute')
+    report=v2_decision(inputs,now)
+    item=dict(first=old.get('first',now),last=now,checks=old.get('checks',0)+1,
+              channel='ChatGPT only',latest=report,feed_gaps=state.get('scan_gaps',[]))
+    item['initial']=old.get('initial',report)
+    history[key]=item
+    for expired in sorted(history)[:-30]: del history[expired]
+    log('V2 silent audit',key,item['checks'],report['decision'],'gaps',','.join(report['gaps']))
+
+def v2_tests():
+    now=stamp('2026-12-28T14:30:00+05:30')
+    assert all(sum(w)==100 for w in V2_WEIGHTS.values())
+    sample={k:dict(at=now,source='fixture',intraday=True,value=1) for k in V2_AGES}
+    sample.update(regime='easing',factors=[1]*7,open=True,liquid=True,same_contract=True,
+                  calendar_verified=True,news_verified=True)
+    def check(**kw): return v2_decision({**sample,**kw},now)['decision']
+    assert check()=='STRONG BULLISH' and check(regime='hawkish',factors=[-1]*7)=='STRONG BEARISH'
+    assert check(factors=[1,1,-1,-1,-1,-1,-1])=='STAND ASIDE'
+    assert check(factors=[0]*7)=='NEUTRAL' and check(regime='crisis')=='STAND ASIDE'
+    assert check(factors=[None]*7)=='WAIT FOR CONFIRMATION'
+    for k in V2_AGES:
+        assert check(**{k:{**sample[k],'at':now-V2_AGES[k]-1}})=='STAND ASIDE'
+    for k in ('same_contract','liquid','calendar_verified','open','news_verified'):
+        assert check(**{k:False})=='STAND ASIDE'
+    for k in (*V2_WINDOWS,'FOMC'):
+        assert check(events=[dict(at=now,kind=k)])=='STAND ASIDE'
+    assert check(events=[dict(at=now+1200,kind='CPI')])=='WAIT FOR CONFIRMATION'
+    assert check(events=[dict(at=now-3600,kind='FOMC',end=now-300)])=='STAND ASIDE'
+    for hour,minute,label,key in BRIEFING_SLOTS:
+        t=DT.fromtimestamp(now,IST).replace(hour=hour,minute=minute).timestamp()
+        window=briefing_slot(t)
+        assert window[2]==key and briefing_slot(t-1) is None
+        state={}
+        for k in V2_AGES: sample[k]['at']=t
+        v2_audit(state,{},t,window)
+        v2_audit(state,{'bridge':{'v2':dict(sample,slot=window[0],cutoff=t)}},t,window)
+        only,=state['v2'].values()
+        assert only['checks']==2 and only['initial']['score'] is None and only['latest']['score']==100
+    print('SONAR V2 offline gates, slots and retry checks passed.')
+
+
+
 def scan_gaps(state,data,now):
     gaps=[]
     for symbol in SYMS:
         q=data.get(symbol) or {}
         try:
             valid=(positive(q.get('price')) and positive(q.get('previous')) and
-                   fresh(quote_time(q['at']),now,86400))
+                   fresh(quote_time(q['at']),now,120 if symbol != "GLD" else 86400))
         except (KeyError,TypeError,ValueError,OverflowError): valid=False
         if not valid: gaps.append(symbol)
     for name in ('fed','auctions','live','world','business'):
@@ -1011,6 +1117,12 @@ def cycle(check=False):
             state['scan_gaps']=gaps
         log('Cloud feed subset only | missing, empty or dated:', ', '.join(gaps) or 'none',
             '| silent recheck on next batch scan' if gaps and window else '')
+    if window and not check:
+        try:
+            v2_audit(state,data,now,window)
+        except (ValueError,TypeError,KeyError,AttributeError,OverflowError,ArithmeticError):
+            log('V2 input error: STAND ASIDE')
+        save(STATE,state)
     details={}
     events,summary=evaluate(state,data,now,check,snapshot=not check,details=details)
     if check:
@@ -1071,6 +1183,8 @@ def run_once():
         return 1
     return 0
 def tests():
+    from unittest.mock import patch
+    with patch(__name__+'.log'): v2_tests()
     assert oil(D('1.5'),1) is None and oil(D('1.50001'),1)==-1
     assert oil(D('0.0001'),-1)==1 and oil(2,0) is None
     assert [auction_score(x) for x in (None,-1,0,1.5,1.501)]==[None,1,0,0,-1]
