@@ -7,7 +7,7 @@ python sonar.py --test        max-priority seven-factor snapshot, even when quie
 python sonar.py --check       read feeds, show coverage, no push or state changes
 python sonar.py --self-test   offline simulated tests
 python sonar.py               max-priority breaking scorecards, checks every 60 seconds
-python sonar.py --once        one weekday scan; notify on triggers or due briefings, then exit
+python sonar.py --once        one weekday scan; notify on breaking triggers only, then exit
 For GitHub Actions set NTFY_TOPIC (and optional NTFY_TOKEN) as secrets.
 Keep sonar-state.json across runs for duplicate suppression and pending retries.
 Never upload local config, state, keys or personal inputs to the repository.
@@ -553,6 +553,26 @@ def news_ok(r):
     if re.search(r'\b(opinion|analysis|forecast|predicts?|prediction|preview|rumou?r|could|may|might|editorial|outlook)\b',r['headline'],re.I): return False
     hosts={urlsplit(x).hostname.removeprefix('www.') for x in r['sources'] if x.startswith('https://') and urlsplit(x).hostname}
     return len(hosts)>=2 or (len(hosts)==1 and r.get('primary') is True)
+def scan_gaps(state,data,now):
+    gaps=[]
+    for symbol in SYMS:
+        q=data.get(symbol) or {}
+        try:
+            valid=(positive(q.get('price')) and positive(q.get('previous')) and
+                   fresh(quote_time(q['at']),now,86400))
+        except (KeyError,TypeError,ValueError,OverflowError): valid=False
+        if not valid: gaps.append(symbol)
+    for name in ('fed','auctions','live','world','business'):
+        if name not in data: gaps.append(name)
+    cache=state.get('cache',{})
+    for name in ('FF','real','holdings'):
+        entry=cache.get(name)
+        if not entry or not entry[1] or not fresh(entry[0],now,3600):
+            gaps.append(name)
+        elif name=='real' and entry[1][0]!=DT.fromtimestamp(now,NY).date().isoformat():
+            gaps.append(name)
+    return gaps
+
 def readfeeds(state,now,check):
     cache=state.setdefault('cache',{})
     tasks={'bridge':local_values,'fed':fed,'auctions':lambda:auctions(now),
@@ -560,7 +580,7 @@ def readfeeds(state,now,check):
     for s in SYMS: tasks[s]=lambda s=s:yahoo(s)
     attempts=state.setdefault('attempts',{})
     for k,fn in [('holdings',lambda:daily(GLD)),('real',lambda:daily(FRED)),('FF',ff)]:
-        if check or (now-cache.get(k,[0])[0]>3600 and now-attempts.get(k,0)>900):
+        if check or (briefing_slot(now) and (k in state.get('scan_gaps',[]) or not state.get('scan_slot')==briefing_slot(now)[0])) or (now-cache.get(k,[0])[0]>3600 and now-attempts.get(k,0)>900):
             attempts[k]=now
             tasks[k]=fn
     data={}
@@ -951,6 +971,13 @@ def test_snapshot():
     print('ntfy confirmed priority 5 (max). Check the locked phone for delivery and sound.')
 
 def push(message,*,test=False,briefing=None):
+    # Only ChatGPT delivers scheduled reports. Keep breaking events independent.
+    if briefing is not None:
+        log('Scheduled ntfy suppressed; local snapshot only',briefing)
+        return
+    return _transport(message,test=test,briefing=briefing)
+
+def _transport(message,*,test=False,briefing=None):
     title=('SONAR TEST | Gold fundamentals' if test else
            'SONAR | '+briefing if briefing else 'SONAR BREAKING | Gold fundamentals')
     headers={'Title':title,'Priority':'max','Markdown':'yes',
@@ -976,6 +1003,14 @@ def cycle(check=False):
         return
     data=readfeeds(state,now,check)
     now=time.time()
+    window=briefing_slot(now)
+    if window or check:
+        gaps=scan_gaps(state,data,now)
+        if window:
+            state['scan_slot']=window[0]
+            state['scan_gaps']=gaps
+        log('Cloud feed subset only | missing, empty or dated:', ', '.join(gaps) or 'none',
+            '| silent recheck on next batch scan' if gaps and window else '')
     details={}
     events,summary=evaluate(state,data,now,check,snapshot=not check,details=details)
     if check:
@@ -1023,7 +1058,7 @@ def cycle(check=False):
         state[key]={**details,'slot':slot}
         if key!='post_asia': state['last_briefing']=state[key].copy()
         save(STATE,state)
-        log('ntfy accepted scheduled briefing',label,slot,'priority max requested')
+        log('Scheduled baseline stored locally',label,slot)
     if failed: raise FeedError('All primary scan feeds failed. Check feed errors above.')
 
 def run_once():
@@ -1091,6 +1126,12 @@ def tests():
     assert len(evaluate(state,data,now+120)[0])==1
     import tempfile
     from unittest.mock import patch
+    with patch(__name__+'._transport') as network, patch(__name__+'.log'):
+        for _,_,label,_ in BRIEFING_SLOTS:
+            push('must stay local',briefing=label)
+        network.assert_not_called()
+    assert {'FF','real','holdings','^TNX'} <= set(scan_gaps({},{},time.time()))
+    assert '^TNX' in scan_gaps({}, {'^TNX':dict(price=4,previous=4,at=time.time()-86401)},time.time())
     # Manual snapshot during a quiet weekend must send once, without touching disk.
     with tempfile.TemporaryDirectory() as folder:
         tmp=Path(folder)/'state.json'
@@ -1191,7 +1232,7 @@ def tests():
         with patch.dict(os.environ,{'NTFY_TOPIC':'sonar-gold-test'}), patch(__name__+'.STATE',target), \
              patch(__name__+'.readfeeds',return_value=briefing_quotes(pre,99)) as feeds, \
              patch(__name__+'.build_opener') as opener, patch(__name__+'.log'), \
-             patch.object(time,'time',return_value=pre) as fake_time:
+             patch(__name__+'.push',_transport), patch.object(time,'time',return_value=pre) as fake_time:
             post=opener.return_value.open
             post.return_value.__enter__.return_value.read.return_value=b'{"id":"simulated","priority":5}'
             post.side_effect=ConnectionError
@@ -1293,7 +1334,7 @@ def main():
     parser=argparse.ArgumentParser(description='SONAR • weekday IST macro alerts')
     group=parser.add_mutually_exclusive_group()
     for arg in ['setup','test','check','self-test']: group.add_argument('--'+arg,action='store_true')
-    group.add_argument('--once',action='store_true',help='Run one weekday IST scan, send qualifying alerts and due briefings, then exit')
+    group.add_argument('--once',action='store_true',help='Run one weekday IST scan, send qualifying breaking alerts only, then exit')
     parser.add_argument('--topic',help='Override ntfy topic for this run only')
     args=parser.parse_args()
     if args.topic: os.environ['NTFY_TOPIC']=args.topic
