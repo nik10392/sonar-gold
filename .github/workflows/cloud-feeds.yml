@@ -95,6 +95,30 @@ jobs:
                   b=await p.chromium.launch(channel='chrome',headless=True)
                   ctx=await b.new_context(timezone_id='America/New_York',locale='en-US')
                   await ctx.route('**/*',lambda r:r.abort() if r.request.resource_type in ('media','font','image') or 'tradingview' in r.request.url.lower() else r.continue_())
+                  async def ice_session(page,body):
+                      # Require the dated one-day chart on the same ICE quote page.
+                      if 'ICE U.S. Dollar Index' not in body or 'RT Quote' not in body: return ''
+                      try:
+                          await page.get_by_text('1D',exact=True).first.click(timeout=3500)
+                          await page.wait_for_timeout(2300)
+                          now=DT.now(NY)
+                          day=now.strftime('%m/%d')
+                          for canvas in (await page.locator('canvas').all())[:12]:
+                              box=await canvas.bounding_box()
+                              if not box or box['width']<300 or box['height']<110: continue
+                              for frac in (0.97,0.82,0.57,0.20,0.05):
+                                  await page.mouse.move(box['x']+frac*box['width'],box['y']+box['height']*.45)
+                                  await page.wait_for_timeout(175)
+                                  text=' '.join((await page.locator('body').inner_text(timeout=2200)).split())
+                                  hit=re.search(r'Date/Time:\s*(\d+/\d+)\s+(\d+:\d+)',text)
+                                  if hit and hit[1]==day:
+                                      stamp=DT.strptime(day+'/'+str(now.year)+' '+hit[2],'%m/%d/%Y %H:%M').replace(tzinfo=NY)
+                                      if 0<=(now-stamp).total_seconds()<1800:
+                                          issues['ice']='date from 1D crosshair'
+                                          return text.split('LATEST ON')[0]+' SESSION '+now.strftime('%b %d, %Y')
+                          issues['ice']='no dated 1D tooltip'
+                      except Exception as ex: issues['ice']='1D '+type(ex).__name__
+                      return ''
                   async def read(k,url):
                       page=await ctx.new_page()
                       try:
@@ -115,6 +139,7 @@ jobs:
                           elif k in ('ice','us2','us10','tips'):
                               issues[k]='RT label but unverified date' if 'RT Quote' in body else 'no RT quote label'
                           else: issues[k]='missing dated quote'
+                          if k=='ice': return (await ice_session(page,body)) or body
                           return body
                       except Exception as e:
                           issues[k]=type(e).__name__;return ''
@@ -172,7 +197,7 @@ jobs:
                       m=re.search(r'Last \| (\d+:\d+ [AP]M) (E[DS]T) ([\d.]+)',ice)
                       if m:
                           date=DT.now(NY).strftime('%b %d, %Y')
-                          if date in ice.split('LATEST ON')[0]:
+                          if 'SESSION '+date in ice:
                               t=parse_time(date,m[1])
                               if DT.fromtimestamp(t,NY).tzname()==m[2]: accept('usd',m[3],t,urls['ice'])
                   spot=pages['spot']
@@ -185,6 +210,8 @@ jobs:
           valid={k:v for k,v in quotes.items() if 0<=now-v['at']<300}
           audit=sonar.v2_decision(valid,now)
           times=[v['at'] for v in valid.values()]
+          if 'spot' in valid and 'gc' in valid:
+              times=[v['at'] for k,v in valid.items() if k!='spot']
           ok=len(times)==5 and max(times)-min(times)<=120
           lines=['## SONAR cloud check '+DT.fromtimestamp(now,UTC).isoformat(timespec='seconds'),
                  'Fresh cores: '+str(len(times))+'/5. Synchronized: '+str(ok),
