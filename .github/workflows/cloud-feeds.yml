@@ -25,6 +25,12 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install --quiet playwright==1.52.0
+      - name: Install local chart text reader
+        run: |
+          if ! command -v tesseract >/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr
+          fi
+        continue-on-error: true
       - name: Check five feeds without broker credentials or notifications
         run: |
           python - <<'PY'
@@ -93,7 +99,7 @@ jobs:
           async def run():
               async with async_playwright() as p:
                   b=await p.chromium.launch(channel='chrome',headless=True)
-                  ctx=await b.new_context(timezone_id='America/New_York',locale='en-US')
+                  ctx=await b.new_context(viewport={'width':1440,'height':1100},device_scale_factor=2,timezone_id='America/New_York',locale='en-US')
                   await ctx.route('**/*',lambda r:r.abort() if r.request.resource_type in ('media','font','image') or 'tradingview' in r.request.url.lower() else r.continue_())
                   async def ice_session(page,body):
                       # Require the dated one-day chart on the same ICE quote page.
@@ -103,20 +109,34 @@ jobs:
                           await page.wait_for_timeout(2300)
                           now=DT.now(NY)
                           day=now.strftime('%m/%d')
+                          import subprocess
+                          seen=0
                           for canvas in (await page.locator('canvas').all())[:12]:
                               box=await canvas.bounding_box()
                               if not box or box['width']<300 or box['height']<110: continue
-                              for frac in (0.97,0.82,0.57,0.20,0.05):
+                              seen+=1
+                              if seen>2: break
+                              issues['ice']='chart loaded but no confirmed session'
+                              # Focus near the latest part of a 09:30-16:00 ET session.
+                              frac_now=max(0.03,min(.97,((now.hour*60+now.minute)-570)/390))
+                              for frac in (frac_now,frac_now*.85,.05,.92,.50):
                                   await page.mouse.move(box['x']+frac*box['width'],box['y']+box['height']*.45)
                                   await page.wait_for_timeout(175)
                                   text=' '.join((await page.locator('body').inner_text(timeout=2200)).split())
                                   hit=re.search(r'Date/Time:\s*(\d+/\d+)\s+(\d+:\d+)',text)
+                                  if not hit:
+                                      # Read only the rendered chart. Do not upload images or raw data.
+                                      clip=dict(x=max(0,box['x']-12),y=max(0,box['y']-8),width=box['width']+24,height=box['height']+40)
+                                      screen=await page.screenshot(clip=clip,timeout=3500)
+                                      result=await asyncio.to_thread(subprocess.run,['tesseract','stdin','stdout','--psm','11'],input=screen,capture_output=True,timeout=4)
+                                      hit=re.search(r'Date/Time:\s*(\d{1,2}/\d{1,2})\s+(\d{1,2}:\d{2})',result.stdout.decode(errors='ignore'),re.I)
                                   if hit and hit[1]==day:
                                       stamp=DT.strptime(day+'/'+str(now.year)+' '+hit[2],'%m/%d/%Y %H:%M').replace(tzinfo=NY)
                                       if 0<=(now-stamp).total_seconds()<1800:
                                           issues['ice']='date from 1D crosshair'
                                           return text.split('LATEST ON')[0]+' SESSION '+now.strftime('%b %d, %Y')
-                          issues['ice']='no dated 1D tooltip'
+                          if not seen: issues['ice']='chart unavailable'
+                          else: issues['ice']='no dated tooltip confirmed'
                       except Exception as ex: issues['ice']='1D '+type(ex).__name__
                       return ''
                   async def read(k,url):
