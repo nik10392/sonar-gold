@@ -18,10 +18,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - run: python -m pip install --quiet playwright==1.52.0
@@ -40,6 +40,8 @@ jobs:
            'usd':'https://www.marketwatch.com/investing/index/dxy',
            'tips':'https://www.cnbc.com/quotes/US10YTIPS',
            'monitor':'https://aerokam.github.io/Treasuries/YieldsMonitor/',
+           'us2':'https://www.cnbc.com/quotes/US2Y',
+           'us10':'https://www.cnbc.com/quotes/US10Y',
            'ice':'https://www.cnbc.com/quotes/.DXY',
            'spot':'https://www.oanda.com/au-en/trading/instruments/xau-usd/',
           }
@@ -99,11 +101,20 @@ jobs:
                           a=await page.goto(url,wait_until='domcontentloaded',timeout=22000)
                           if a and a.status>=400:
                               issues[k]='HTTP '+str(a.status); return ''
-                          await page.wait_for_timeout(6000)
+                          if k=='monitor':
+                              try:
+                                  await page.get_by_text('TIPS latest:',exact=True).wait_for(timeout=30000)
+                              except Exception: pass
+                          else:
+                              await page.wait_for_timeout(9000)
                           body=' '.join((await page.locator('body').inner_text(timeout=5000)).split())
                           if re.search(r'verify you are human|captcha|access denied|not a robot',body,re.I):
                               issues[k]='access check';return ''
-                          issues[k]='missing dated quote'
+                          if k=='monitor':
+                              issues[k]='dated tables' if 'TIPS latest:' in body and 'No data' not in body else 'no live tables'
+                          elif k in ('ice','us2','us10','tips'):
+                              issues[k]='RT label but unverified date' if 'RT Quote' in body else 'no RT quote label'
+                          else: issues[k]='missing dated quote'
                           return body
                       except Exception as e:
                           issues[k]=type(e).__name__;return ''
@@ -130,6 +141,31 @@ jobs:
                       except Exception as e: issues[k]=type(e).__name__
                   try: tips(pages['tips'],pages['monitor'])
                   except Exception as e: issues['tips']=type(e).__name__
+                  # Monitor row times are plotted minute starts. Only use a current
+                  # dated panel with a matching, separately displayed RT yield.
+                  mon=pages['monitor'].replace('\u2212','-')
+                  for k,label,term,header,ticker in [('two','Treasuries','2-Year','us2','US2Y'),('ten','Treasuries','10-Year','us10','US10Y'),('tips','TIPS','10-Year','tips','US10YTIPS')]:
+                      try:
+                          panel=mon.split('TREASURIES')[0 if k=='tips' else 1]
+                          row=re.search(term+r'\s+(-?[\d.]+)%\s+[+-]?[\d.]+%\s+(\d+:\d+)',panel)
+                          stamp=re.search(label+r' latest:\s*(\w+ \d+),\s*(\d+:\d+) ET',mon)
+                          if not row or not stamp or 'Updating...' in mon or 'Time Series' in mon[:10]: continue
+                          day=stamp[1]+', '+str(DT.now(NY).year)
+                          event=DT.strptime(day+' '+row[2],'%b %d, %Y %H:%M').replace(tzinfo=NY).timestamp()
+                          group=DT.strptime(day+' '+stamp[2],'%b %d, %Y %H:%M').replace(tzinfo=NY).timestamp()
+                          if abs(group-event)>120 or not 0<=time.time()-group<300: continue
+                          head=pages[header]
+                          match=re.search(r'Yield \| (\d+:\d+ [AP]M) (E[DS]T) (-?[\d.]+)%',head)
+                          if match and ticker in head and 'RT Quote' in head:
+                              obs=parse_time(day,match[1])
+                              if abs(obs-event)<=120 and DT.fromtimestamp(obs,NY).tzname()==match[2] and float(row[1])==float(match[3]):
+                                  accept(k,match[3],obs,urls[header])
+                                  continue
+                          # The portal publishes dated on-the-run bid yields. Use only
+                          # the row's own conservative time when corroboration is absent.
+                          if 'Market Yields' in mon and 'Quoted' in mon and 'Times are ET' in mon and 'delayed' not in mon.lower():
+                              accept(k,row[1],event,urls['monitor'])
+                      except (ValueError,IndexError,TypeError): continue
                   # A date-only or clock-only screen is never promoted to live.
                   ice=pages['ice']
                   if 'ICE U.S. Dollar Index' in ice and 'RT Quote' in ice:
@@ -153,11 +189,13 @@ jobs:
           lines=['## SONAR cloud check '+DT.fromtimestamp(now,UTC).isoformat(timespec='seconds'),
                  'Fresh cores: '+str(len(times))+'/5. Synchronized: '+str(ok),
                  'SONAR V2 risk gate: '+audit['decision'],'']
-          for k in ['gc','spot','usd','ice','two','ten','tips','monitor']:
+          for k in ['gc','spot','usd','ice','two','us2','ten','us10','tips','monitor']:
               status=DT.fromtimestamp(valid[k]['at'],UTC).isoformat() if k in valid else issues.get(k,'unverified')
               lines.append('- '+k+': '+status)
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f: print('\n'.join(lines),file=f)
           print('\n'.join(lines))
-          if not ok: print('::warning::Incomplete cloud coverage. Do not treat as a live five-feed report.')
+          if not ok:
+              print('::warning::Incomplete cloud coverage. Do not treat as a live five-feed report.')
+              if os.getenv('GITHUB_EVENT_NAME') in ('push','workflow_dispatch'): raise SystemExit(1)
           PY
 
