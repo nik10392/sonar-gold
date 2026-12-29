@@ -116,6 +116,24 @@ jobs:
                   issues['xau']='context only, fetched '+DT.fromtimestamp(t,UTC).isoformat()
               except Exception as e: issues['xau']=type(e).__name__+str(getattr(e,'code',''))
           
+          def bullion():
+              url='https://standardbullion.com/spot-prices.json'
+              try:
+                  with urllib.request.urlopen(url,timeout=10) as r:
+                      data=json.load(r)
+                  if data.get('source')!='Standard Bullion' or data.get('unit')!='USD per troy ounce':
+                      raise ValueError('provider or units')
+                  q=next(m for m in data['metals'] if m['symbol']=='XAU')
+                  t=sonar.stamp(data['updated'])
+                  bid,ask=float(q['bid']),float(q['ask'])
+                  if not 0<bid<=ask<100000 or not 0<=time.time()-t<300:
+                      issues['dealer']='stale, future or invalid';return
+                  context['dealer']=dict(source=url,at=t,bid=bid,ask=ask,unit='USD/oz',
+                      attribution='Data by Standard Bullion - https://standardbullion.com',
+                      label='Indicative dealer XAU/USD, not OANDA or COMEX')
+                  issues['dealer']='XAU bid/ask '+DT.fromtimestamp(t,UTC).isoformat()
+              except Exception as ex:
+                  issues['dealer']=type(ex).__name__+str(getattr(ex,'code',''))
           async def stream():
               try:
                   import yfinance as yf
@@ -222,7 +240,7 @@ jobs:
                           sym='GC'+'FGHJKMNQUVXZ'[month.month-1]+month.strftime('%y')+'.CMX'
                           await api('gc',sym)
                       except Exception as e: issues['gc']=type(e).__name__+str(getattr(e,'code',''))
-                  out=await asyncio.gather(*(read(k,u) for k,u in urls.items()),api('usd','DX-Y.NYB'),gold(),asyncio.to_thread(extra_gold),stream())
+                  out=await asyncio.gather(*(read(k,u) for k,u in urls.items()),api('usd','DX-Y.NYB'),gold(),asyncio.to_thread(extra_gold),asyncio.to_thread(bullion),stream())
                   pages=dict(zip(urls,out))
                   for k in ('two','ten','usd'):
                       try: market(k,pages[k])
@@ -271,6 +289,8 @@ jobs:
           asyncio.run(run())
           now=time.time()
           valid={k:v for k,v in quotes.items() if 0<=now-v['at']<300}
+          if 'dealer' in context and now-context['dealer']['at']>=300: del context['dealer']
+          if 'xau' in context and now-context['xau']['provider_fetch']>=300: del context['xau']
           audit=sonar.v2_decision(valid,now)
           times=[v['at'] for v in valid.values()]
           if 'spot' in valid and 'gc' in valid:
@@ -279,7 +299,11 @@ jobs:
           lines=['## SONAR cloud check '+DT.fromtimestamp(now,UTC).isoformat(timespec='seconds'),
                  'Fresh cores: '+str(len(times))+'/5. Synchronized: '+str(ok),
                  'SONAR V2 risk gate: '+audit['decision'],'']
-          for k in ['gc','spot','xau','usd','stream','ice','two','us2','ten','us10','tips','monitor']:
+          if 'dealer' in context:
+              alt=[valid[k]['at'] for k in ('two','ten','tips','usd') if k in valid]+[context['dealer']['at']]
+              lines.append('Alternative coverage including dealer gold: '+str(len(alt))+'/5; within 120s: '+str(len(alt)==5 and max(alt)-min(alt)<=120))
+              lines.append('Data by Standard Bullion - https://standardbullion.com (indicative context only)')
+          for k in ['gc','spot','dealer','xau','usd','stream','ice','two','us2','ten','us10','tips','monitor']:
               status=DT.fromtimestamp(valid[k]['at'],UTC).isoformat() if k in valid else issues.get(k,'unverified')
               lines.append('- '+k+': '+status)
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f: print('\n'.join(lines),file=f)
@@ -287,6 +311,9 @@ jobs:
           from nacl.public import SealedBox,PublicKey,PrivateKey
           import hashlib,pathlib
           packet=dict(schema='sonar.v1',run=os.environ['GITHUB_RUN_ID'],commit=os.environ['GITHUB_SHA'],cutoff=now,quotes=valid,context=context,issues=issues)
+          packet['units']={'two':'%','ten':'%','tips':'%','usd':'index points','gc':'USD/oz','spot':'USD/oz'}
+          packet['strict_cores']=len(times)
+          packet['sync']=ok
           raw=json.dumps(packet,allow_nan=False).encode()
           # Check both serialization and the recipient format with a disposable key.
           test=PrivateKey.generate()
