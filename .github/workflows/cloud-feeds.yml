@@ -161,26 +161,31 @@ jobs:
                       # Require the dated one-day chart on the same ICE quote page.
                       if 'ICE U.S. Dollar Index' not in body or 'RT Quote' not in body: return ''
                       try:
+                          stage='chart control'
                           choice=page.get_by_text('1D',exact=True)
                           for node in (await choice.all())[:4]:
-                              if await node.is_visible():
-                                  await node.scroll_into_view_if_needed(timeout=2600)
-                                  await node.click(timeout=4500)
+                              try:
+                                  if not await node.is_visible(): continue
+                                  await node.click(timeout=5500)
                                   break
+                              except Exception: continue
+                          stage='chart render'
                           await page.wait_for_timeout(2300)
                           now=DT.now(NY)
                           day=now.strftime('%m/%d')
                           import subprocess
                           seen=0
                           for canvas in (await page.locator('canvas').all())[:12]:
-                              box=await canvas.bounding_box()
+                              try: box=await canvas.bounding_box(timeout=1800)
+                              except Exception: continue
                               if not box or box['width']<300 or box['height']<110: continue
                               seen+=1
                               if seen>2: break
                               issues['ice']='chart loaded but no confirmed session'
                               # Focus near the latest part of a 09:30-16:00 ET session.
                               frac_now=max(0.03,min(.97,((now.hour*60+now.minute)-570)/390))
-                              for frac in (frac_now,frac_now*.85,.05,.92,.50):
+                              stage='chart date'
+                              for frac in (frac_now,frac_now*.85,frac_now*.73,.05,.92,.50):
                                   await page.mouse.move(box['x']+frac*box['width'],box['y']+box['height']*.45)
                                   await page.wait_for_timeout(175)
                                   text=' '.join((await page.locator('body').inner_text(timeout=2200)).split())
@@ -188,17 +193,18 @@ jobs:
                                   if not hit:
                                       # Read only the rendered chart. Do not upload images or raw data.
                                       clip=dict(x=max(0,box['x']-12),y=max(0,box['y']-8),width=box['width']+24,height=box['height']+40)
-                                      screen=await page.screenshot(clip=clip,timeout=3500)
+                                      try: screen=await page.screenshot(clip=clip,timeout=4500)
+                                      except Exception: continue
                                       result=await asyncio.to_thread(subprocess.run,['tesseract','stdin','stdout','--psm','11'],input=screen,capture_output=True,timeout=4)
                                       hit=re.search(r'Date/Time:\s*(\d{1,2}/\d{1,2})\s+(\d{1,2}:\d{2})',result.stdout.decode(errors='ignore'),re.I)
                                   if hit and hit[1]==day:
                                       stamp=DT.strptime(day+'/'+str(now.year)+' '+hit[2],'%m/%d/%Y %H:%M').replace(tzinfo=NY)
-                                      if 0<=(now-stamp).total_seconds()<1800:
+                                      if 0<=(now-stamp).total_seconds()<1800 and 'RT Quote' in text:
                                           issues['ice']='date from 1D crosshair'
                                           return text.split('LATEST ON')[0]+' SESSION '+now.strftime('%b %d, %Y')
                           if not seen: issues['ice']='chart unavailable'
                           else: issues['ice']='no dated tooltip confirmed'
-                      except Exception as ex: issues['ice']='1D '+type(ex).__name__
+                      except Exception as ex: issues['ice']=stage+' '+type(ex).__name__
                       return ''
                   async def read(k,url):
                       page=await ctx.new_page()
@@ -220,7 +226,13 @@ jobs:
                           elif k in ('ice','us2','us10','tips'):
                               issues[k]='RT label but unverified date' if 'RT Quote' in body else 'no RT quote label'
                           else: issues[k]='missing dated quote'
-                          if k=='ice': return (await ice_session(page,body)) or body
+                          if k=='ice':
+                              result=await ice_session(page,body)
+                              if not result and 'RT Quote' in body:
+                                  await page.set_viewport_size(dict(width=1280,height=950))
+                                  await page.wait_for_timeout(2200)
+                                  result=await ice_session(page,body)
+                              return result or body
                           return body
                       except Exception as e:
                           issues[k]=type(e).__name__;return ''
